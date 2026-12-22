@@ -86,6 +86,9 @@ pub const XFS_FIBT_CRC_MAGIC: u32 = 0x46494233; // "FIB3"
 /// Magic number for the v5 reference-count B+tree.
 pub const XFS_REFCOUNT_CRC_MAGIC: u32 = 0x5233_4643; // "R3FC"
 
+/// Reverse-mapping B+tree magic ("RMB3").
+pub const XFS_RMAP_CRC_MAGIC: u32 = 0x524D_4233;
+
 // ─── Sizes ────────────────────────────────────────────────────────────────
 
 /// Minimum superblock size (v4).

@@ -53,6 +53,8 @@ pub mod journal;
 pub mod log_format;
 pub mod refcount;
 #[cfg(feature = "alloc")]
+pub mod rmap;
+#[cfg(feature = "alloc")]
 pub mod short_btree;
 pub mod superblock;
 
