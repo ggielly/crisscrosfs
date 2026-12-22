@@ -218,7 +218,10 @@ impl LogInodeItem {
         inode_size: usize,
         lsn: u64,
     ) -> FsResult<Self> {
-        if buffer_len == 0 || block_num > i64::MAX as u64 {
+        if buffer_len == 0
+            || buffer_len > XFS_MAX_BLOCKSIZE as u32 / XLOG_HEADER_SIZE as u32
+            || block_num > i64::MAX as u64
+        {
             return Err(FsError::InvalidBlockAddress);
         }
         let core_size = inode.core.data_fork_offset();
@@ -1063,6 +1066,7 @@ fn inode_regions(item: &LogInodeItem) -> FsResult<Vec<&[u8]>> {
             != 0
         || item.boffset > i32::MAX as u32
         || item.buffer_len == 0
+        || item.buffer_len > XFS_MAX_BLOCKSIZE as u32 / XLOG_HEADER_SIZE as u32
     {
         return Err(FsError::Corrupted);
     }
@@ -1208,7 +1212,7 @@ fn transaction_payload(tx: &LogTransaction, tid: u32, payload_len: usize) -> FsR
     for item in &tx.inode_items {
         if item.block_num > i64::MAX as u64
             || item.buffer_len == 0
-            || item.buffer_len > i32::MAX as u32
+            || item.buffer_len > XFS_MAX_BLOCKSIZE as u32 / XLOG_HEADER_SIZE as u32
         {
             return Err(FsError::InvalidBlockAddress);
         }
@@ -1522,6 +1526,12 @@ fn decode_buffer_item(
         return Err(FsError::Corrupted);
     }
     let region_count = read_u16(blf, 2, endian) as usize;
+    // A buffer log item always dirties at least one chunk; an empty bitmap is
+    // not a legal full-image marker on disk and must never be interpreted as
+    // one during recovery.
+    if region_count == 0 {
+        return Err(FsError::Corrupted);
+    }
 
     let chunks = blf_len * (XLOG_HEADER_SIZE / XFS_BLF_CHUNK);
     for bit in chunks..map_size * XFS_BLF_BITS_PER_WORD {
@@ -1603,7 +1613,10 @@ fn decode_inode_item(
     let block_num = read_i64(format, 40, endian);
     let buffer_len = read_u32(format, 48, endian);
     let boffset = read_u32(format, 52, endian);
-    if block_num < 0 || buffer_len == 0 || buffer_len > i32::MAX as u32 || boffset > i32::MAX as u32
+    if block_num < 0
+        || buffer_len == 0
+        || buffer_len > XFS_MAX_BLOCKSIZE as u32 / XLOG_HEADER_SIZE as u32
+        || boffset > i32::MAX as u32
     {
         return Err(FsError::Corrupted);
     }
