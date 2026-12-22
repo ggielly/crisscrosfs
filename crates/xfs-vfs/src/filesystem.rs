@@ -920,22 +920,21 @@ impl XfsVfs {
         if inode.core.aformat != xfs_rs::InodeFormat::Extents.to_u8() {
             return Err(FsError::NotSupported);
         }
-        // A single leaf block at attribute logical block zero; values must be
-        // inline (remote values are read-only for now).
         let count = usize::try_from(inode.core.attr_extent_count())
             .map_err(|_| FsError::ArithmeticOverflow)?;
         if count == 0 || count > fork.len() / Extent::SIZE {
             return Err(FsError::Corrupted);
         }
-        let mut leaf_block = None;
+        let mut extents = Vec::with_capacity(count);
         for index in 0..count {
             let offset = index * Extent::SIZE;
-            let extent = Extent::parse(&fork[offset..offset + Extent::SIZE])?;
-            if extent.file_offset == 0 {
-                leaf_block = Some(extent.start_block);
-            }
+            extents.push(Extent::parse(&fork[offset..offset + Extent::SIZE])?);
         }
-        let leaf_block = leaf_block.ok_or(FsError::Corrupted)?;
+        let leaf_block = extents
+            .iter()
+            .find(|extent| extent.file_offset == 0)
+            .map(|extent| extent.start_block)
+            .ok_or(FsError::Corrupted)?;
         let mut leaf_raw = vec![0u8; self.superblock.block_size as usize];
         read_exact_at(
             self.device.as_ref(),
@@ -946,20 +945,69 @@ impl XfsVfs {
             self.filesystem_size,
         )?;
         let entries = xfs_rs::attr::parse_leaf_attrs(&leaf_raw, self.superblock.is_v5())?;
-        entries
-            .into_iter()
-            .map(|attr| {
-                if attr.flags & xfs_rs::attr::XFS_ATTR_LOCAL == 0 {
-                    return Err(FsError::NotSupported);
-                }
-                Ok(xfs_rs::attr::LocalAttr {
-                    name: attr.name,
-                    value: attr.value.ok_or(FsError::Corrupted)?,
-                    // XFS_ATTR_LOCAL describes storage, not the namespace.
-                    flags: attr.flags & !xfs_rs::attr::XFS_ATTR_LOCAL,
-                })
-            })
-            .collect()
+        let mut result = Vec::with_capacity(entries.len());
+        for attr in entries {
+            let value = if attr.flags & xfs_rs::attr::XFS_ATTR_LOCAL != 0 {
+                attr.value.ok_or(FsError::Corrupted)?
+            } else {
+                self.read_remote_attr_value(ino, &extents, attr.value_block, attr.value_len)?
+            };
+            result.push(xfs_rs::attr::LocalAttr {
+                name: attr.name,
+                value,
+                // XFS_ATTR_LOCAL describes storage, not the namespace.
+                flags: attr.flags & !xfs_rs::attr::XFS_ATTR_LOCAL,
+            });
+        }
+        Ok(result)
+    }
+
+    fn read_remote_attr_value(
+        &self,
+        ino: u64,
+        extents: &[Extent],
+        value_block: u32,
+        value_len: u32,
+    ) -> FsResult<Vec<u8>> {
+        let block_size = self.superblock.block_size as usize;
+        let is_v5 = self.superblock.is_v5();
+        let capacity = xfs_rs::attr::remote_attr_chunk_capacity(block_size, is_v5)?;
+        let value_len = usize::try_from(value_len).map_err(|_| FsError::FileTooLarge)?;
+        let blocks = value_len.div_ceil(capacity);
+        let mut value = Vec::with_capacity(value_len);
+        let mut offset = 0usize;
+        for index in 0..blocks {
+            let logical = u64::from(value_block)
+                .checked_add(index as u64)
+                .ok_or(FsError::ArithmeticOverflow)?;
+            let extent = extents
+                .iter()
+                .find(|extent| extent.contains_file_block(logical))
+                .ok_or(FsError::Corrupted)?;
+            let physical = extent.translate(logical)?;
+            let mut raw = vec![0u8; block_size];
+            read_exact_at(
+                self.device.as_ref(),
+                physical
+                    .checked_mul(u64::from(self.superblock.block_size))
+                    .ok_or(FsError::ArithmeticOverflow)?,
+                &mut raw,
+                self.filesystem_size,
+            )?;
+            let chunk = capacity.min(value_len - offset);
+            let data = xfs_rs::attr::decode_remote_attr_chunk(
+                &raw,
+                u32::try_from(offset).map_err(|_| FsError::FileTooLarge)?,
+                chunk,
+                is_v5,
+                ino,
+                self.superblock.metadata_uuid(),
+                xfs_rs::address::fs_block_to_daddr(physical, block_size)?,
+            )?;
+            value.extend_from_slice(data);
+            offset += chunk;
+        }
+        Ok(value)
     }
 
     fn attach_posix_acl(&self, ino: u64, inode: &Inode, info: &mut VfsFileInfo) -> FsResult<()> {

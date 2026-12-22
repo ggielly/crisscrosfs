@@ -97,9 +97,11 @@ A transaction that does not fit one record is written as several records;
 operations are merged across them and `XLOG_CONTINUE_TRANS` fragments are
 appended to the operation they continue before decoding.
 
-Local (shortform) `user.*` extended attributes can be set, replaced and
-removed. The mutation adjusts `di_forkoff`, `di_aformat` and the inode CRC, and
-is logged as a normal inode transaction. Leaf/remote attribute forks are still
+`user.*` extended attributes can be set, replaced and removed in the local
+(shortform) fork and in a single leaf block, including values stored in remote
+blocks. The mutation adjusts `di_forkoff`, `di_aformat`, `di_anextents`,
+`di_nblocks` and the inode CRC, allocates or frees the leaf and remote blocks,
+and is logged as a normal inode transaction. Attribute btree forks are still
 refused.
 
 Not implemented: `XFS_BLF_INODE_BUF` next-unlinked processing, the cancellation

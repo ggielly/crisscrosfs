@@ -765,6 +765,92 @@ pub fn serialize_leaf_attrs(
     Ok(raw)
 }
 
+/// Value bytes stored in one remote attribute block.
+pub fn remote_attr_chunk_capacity(block_size: usize, is_v5: bool) -> FsResult<usize> {
+    if is_v5 {
+        block_size
+            .checked_sub(ATTR_RMT_HEADER_SIZE)
+            .ok_or(FsError::BufferTooSmall)
+    } else {
+        Ok(block_size)
+    }
+}
+
+/// Encode one chunk of a remote attribute value.
+///
+/// `disk_address` is the 512-byte disk address of this chunk's block. The v5
+/// on-disk header keeps the log sequence field at its "not yet logged" value,
+/// which is what readers validate.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_remote_attr_chunk(
+    data: &[u8],
+    value_offset: u32,
+    block_size: usize,
+    is_v5: bool,
+    owner: u64,
+    uuid: [u8; 16],
+    disk_address: u64,
+) -> FsResult<Vec<u8>> {
+    let capacity = remote_attr_chunk_capacity(block_size, is_v5)?;
+    if data.is_empty() || data.len() > capacity {
+        return Err(FsError::InvalidArgument);
+    }
+    let mut raw = vec![0u8; block_size];
+    if is_v5 {
+        raw[0..4].copy_from_slice(&XFS_ATTR3_RMT_MAGIC.to_be_bytes());
+        raw[4..8].copy_from_slice(&value_offset.to_be_bytes());
+        raw[8..12].copy_from_slice(
+            &u32::try_from(data.len())
+                .map_err(|_| FsError::FileTooLarge)?
+                .to_be_bytes(),
+        );
+        raw[16..32].copy_from_slice(&uuid);
+        raw[32..40].copy_from_slice(&owner.to_be_bytes());
+        raw[40..48].copy_from_slice(&disk_address.to_be_bytes());
+        raw[48..56].copy_from_slice(&u64::MAX.to_be_bytes());
+        raw[ATTR_RMT_HEADER_SIZE..ATTR_RMT_HEADER_SIZE + data.len()].copy_from_slice(data);
+        crate::crc::recalculate_crc_le(&mut raw, ATTR_RMT_CRC_OFFSET)
+            .ok_or(FsError::BufferTooSmall)?;
+    } else {
+        raw[..data.len()].copy_from_slice(data);
+    }
+    Ok(raw)
+}
+
+/// Validate one remote attribute block and return its value bytes.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_remote_attr_chunk(
+    raw: &[u8],
+    value_offset: u32,
+    chunk_len: usize,
+    is_v5: bool,
+    owner: u64,
+    uuid: [u8; 16],
+    disk_address: u64,
+) -> FsResult<&[u8]> {
+    let capacity = remote_attr_chunk_capacity(raw.len(), is_v5)?;
+    if chunk_len == 0 || chunk_len > capacity {
+        return Err(FsError::Corrupted);
+    }
+    if !is_v5 {
+        return raw.get(..chunk_len).ok_or(FsError::BufferTooSmall);
+    }
+    if raw.read_be_u32(0)? != XFS_ATTR3_RMT_MAGIC
+        || raw.read_be_u32(4)? != value_offset
+        || raw.read_be_u32(8)? != u32::try_from(chunk_len).map_err(|_| FsError::FileTooLarge)?
+        || raw[16..32] != uuid
+        || raw.read_be_u64(32)? != owner
+        || raw.read_be_u64(40)? != disk_address
+        || raw.read_be_u64(48)? != u64::MAX
+    {
+        return Err(FsError::Corrupted);
+    }
+    let crc = raw.read_le_u32(ATTR_RMT_CRC_OFFSET)?;
+    crc::verify_crc32c_field(raw, ATTR_RMT_CRC_OFFSET, crc, true)?;
+    raw.get(ATTR_RMT_HEADER_SIZE..ATTR_RMT_HEADER_SIZE + chunk_len)
+        .ok_or(FsError::BufferTooSmall)
+}
+
 enum AttrExtentMap {
     Inline(Vec<Extent>),
     Btree(BmbtRoot),
@@ -1808,6 +1894,31 @@ mod tests {
             flags: 0,
         }])
         .is_err());
+    }
+
+    #[test]
+    fn remote_value_chunks_round_trip() {
+        let data: Vec<u8> = (0..100u8).collect();
+        for is_v5 in [false, true] {
+            let raw =
+                encode_remote_attr_chunk(&data, 40, 512, is_v5, 77, [0xA5; 16], 1234).unwrap();
+            let decoded =
+                decode_remote_attr_chunk(&raw, 40, data.len(), is_v5, 77, [0xA5; 16], 1234)
+                    .unwrap();
+            assert_eq!(decoded, data);
+            if is_v5 {
+                assert!(decode_remote_attr_chunk(
+                    &raw,
+                    40,
+                    data.len(),
+                    is_v5,
+                    78,
+                    [0xA5; 16],
+                    1234
+                )
+                .is_err());
+            }
+        }
     }
 
     #[test]

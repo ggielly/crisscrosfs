@@ -359,6 +359,8 @@ struct AttrEntry {
     name: Vec<u8>,
     flags: u8,
     value: Vec<u8>,
+    /// Remote value location and length, when the value is not inline.
+    remote: Option<(u32, u32)>,
 }
 
 impl WriteContext<'_> {
@@ -827,6 +829,7 @@ impl WriteContext<'_> {
                     name: attr.name,
                     flags: attr.flags,
                     value: attr.value,
+                    remote: None,
                 })
                 .collect();
             return Ok((entries, Vec::new()));
@@ -849,20 +852,22 @@ impl WriteContext<'_> {
             .iter()
             .find(|extent| extent.file_offset == 0)
             .ok_or(FsError::Corrupted)?;
-        if leaf.block_count != 1 || leaf.is_unwritten {
+        if leaf.is_unwritten {
             return Err(FsError::NotSupported);
         }
         let raw = self.read_block(leaf.start_block)?;
         let mut entries = Vec::new();
         for attr in xfs_rs::attr::parse_leaf_attrs(&raw, self.superblock.is_v5())? {
-            if attr.flags & xfs_rs::attr::XFS_ATTR_LOCAL == 0 {
-                // Remote values are not mutated yet.
-                return Err(FsError::NotSupported);
-            }
+            let remote = if attr.flags & xfs_rs::attr::XFS_ATTR_LOCAL != 0 {
+                None
+            } else {
+                Some((attr.value_block, attr.value_len))
+            };
             entries.push(AttrEntry {
                 name: attr.name,
                 flags: attr.flags & !xfs_rs::attr::XFS_ATTR_LOCAL,
-                value: attr.value.ok_or(FsError::Corrupted)?,
+                value: attr.value.unwrap_or_default(),
+                remote,
             });
         }
         Ok((entries, extents))
@@ -909,6 +914,125 @@ impl WriteContext<'_> {
         Ok(())
     }
 
+    fn attr_map_remove(extents: &mut Vec<Extent>, logical: u64) -> FsResult<Option<u64>> {
+        let Some(index) = extents
+            .iter()
+            .position(|extent| extent.contains_file_block(logical))
+        else {
+            return Ok(None);
+        };
+        let extent = extents.remove(index);
+        let before = logical - extent.file_offset;
+        let physical = extent
+            .start_block
+            .checked_add(before)
+            .ok_or(FsError::ArithmeticOverflow)?;
+        if before != 0 {
+            extents.push(Extent {
+                block_count: u32::try_from(before).map_err(|_| FsError::FileTooLarge)?,
+                ..extent
+            });
+        }
+        let after = u64::from(extent.block_count) - before - 1;
+        if after != 0 {
+            extents.push(Extent {
+                file_offset: logical + 1,
+                start_block: physical + 1,
+                block_count: u32::try_from(after).map_err(|_| FsError::FileTooLarge)?,
+                is_unwritten: false,
+            });
+        }
+        coalesce_extents(extents)?;
+        Ok(Some(physical))
+    }
+
+    fn free_remote_value(
+        &mut self,
+        ino: u64,
+        block: u32,
+        len: u32,
+        extents: &mut Vec<Extent>,
+    ) -> FsResult<()> {
+        let block_size = self.superblock.block_size as usize;
+        let capacity =
+            xfs_rs::attr::remote_attr_chunk_capacity(block_size, self.superblock.is_v5())?;
+        let blocks = (len as usize).div_ceil(capacity);
+        for index in 0..blocks {
+            let logical = block
+                .checked_add(u32::try_from(index).map_err(|_| FsError::FileTooLarge)?)
+                .ok_or(FsError::ArithmeticOverflow)?;
+            if let Some(physical) = Self::attr_map_remove(extents, u64::from(logical))? {
+                self.allocator.free_blocks(
+                    FreeExtent::from_absolute_block(physical, 1, self.superblock.ag_blocks)?,
+                    ExtentOwner::new(ino, xfs_rs::XFS_RMAP_OFF_ATTR_FORK | u64::from(logical)),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Allocate one block per remote-value chunk and encode the chunk images.
+    fn allocate_remote_value(
+        &mut self,
+        ino: u64,
+        base: u32,
+        value: &[u8],
+        extents: &mut Vec<Extent>,
+    ) -> FsResult<Vec<(u32, Vec<u8>)>> {
+        let block_size = self.superblock.block_size as usize;
+        let is_v5 = self.superblock.is_v5();
+        let capacity = xfs_rs::attr::remote_attr_chunk_capacity(block_size, is_v5)?;
+        let mut output = Vec::new();
+        let mut offset = 0usize;
+        let mut index = 0u32;
+        while offset < value.len() {
+            let chunk_len = capacity.min(value.len() - offset);
+            let logical = base.checked_add(index).ok_or(FsError::ArithmeticOverflow)?;
+            let allocation = match self.allocator.allocate_blocks(
+                1,
+                ExtentOwner::new(ino, xfs_rs::XFS_RMAP_OFF_ATTR_FORK | u64::from(logical)),
+            ) {
+                Ok(allocation) => allocation,
+                Err(error) => {
+                    for rollback in 0..index {
+                        let rollback_logical = base + rollback;
+                        if let Some(physical) =
+                            Self::attr_map_remove(extents, u64::from(rollback_logical))?
+                        {
+                            self.allocator.free_blocks(
+                                FreeExtent::from_absolute_block(
+                                    physical,
+                                    1,
+                                    self.superblock.ag_blocks,
+                                )?,
+                                ExtentOwner::new(
+                                    ino,
+                                    xfs_rs::XFS_RMAP_OFF_ATTR_FORK | u64::from(rollback_logical),
+                                ),
+                            )?;
+                        }
+                    }
+                    return Err(error);
+                }
+            };
+            let physical = allocation.to_absolute_block(self.superblock.ag_blocks)?;
+            Self::attr_map_insert(extents, u64::from(logical), physical)?;
+            let raw = xfs_rs::attr::encode_remote_attr_chunk(
+                &value[offset..offset + chunk_len],
+                u32::try_from(offset).map_err(|_| FsError::FileTooLarge)?,
+                block_size,
+                is_v5,
+                ino,
+                self.superblock.metadata_uuid(),
+                self.disk_address(physical)?,
+            )?;
+            output.push((logical, raw));
+            offset += chunk_len;
+            index += 1;
+        }
+        Ok(output)
+    }
+
     fn mutate_xattr(&mut self, ino: u64, name: &str, value: Option<&[u8]>) -> FsResult<()> {
         // XFS stores the user-namespace suffix and encodes the namespace in
         // the entry flags; the VFS presents "user.<suffix>".
@@ -938,26 +1062,30 @@ impl WriteContext<'_> {
 
         match value {
             Some(value) => {
-                if let Some(existing) = entries.iter_mut().find(|entry| {
+                if let Some(index) = entries.iter().position(|entry| {
                     entry.name == storage_name && entry.flags & !xfs_rs::attr::XFS_ATTR_LOCAL == 0
                 }) {
-                    existing.value = value.to_vec();
-                } else {
-                    entries.push(AttrEntry {
-                        name: storage_name.to_vec(),
-                        flags: 0,
-                        value: value.to_vec(),
-                    });
+                    let old = entries.remove(index);
+                    if let Some((block, len)) = old.remote {
+                        self.free_remote_value(ino, block, len, &mut extents)?;
+                    }
                 }
+                entries.push(AttrEntry {
+                    name: storage_name.to_vec(),
+                    flags: 0,
+                    value: value.to_vec(),
+                    remote: None,
+                });
             }
             None => {
-                let before = entries.len();
-                entries.retain(|entry| {
-                    !(entry.name == storage_name
-                        && entry.flags & !xfs_rs::attr::XFS_ATTR_LOCAL == 0)
-                });
-                if entries.len() == before {
+                let Some(index) = entries.iter().position(|entry| {
+                    entry.name == storage_name && entry.flags & !xfs_rs::attr::XFS_ATTR_LOCAL == 0
+                }) else {
                     return Err(FsError::NotFound);
+                };
+                let old = entries.remove(index);
+                if let Some((block, len)) = old.remote {
+                    self.free_remote_value(ino, block, len, &mut extents)?;
                 }
             }
         }
@@ -971,11 +1099,12 @@ impl WriteContext<'_> {
         )
         .map_err(|_| FsError::NoSpace)?;
 
-        // Prefer the local shortform fork when every attribute fits.
+        // Prefer the local shortform fork when every value is inline.
         let mut chosen_format = 0u8;
         let mut fork_image = Vec::new();
         let mut leaf_image = None;
-        if !entries.is_empty() {
+        let mut remote_images: Vec<(u32, Vec<u8>)> = Vec::new();
+        if !entries.is_empty() && entries.iter().all(|entry| entry.remote.is_none()) {
             let local_attrs: Vec<xfs_rs::attr::LocalAttr> = entries
                 .iter()
                 .map(|entry| xfs_rs::attr::LocalAttr {
@@ -997,13 +1126,36 @@ impl WriteContext<'_> {
         }
 
         if !entries.is_empty() && fork_image.is_empty() {
-            // Leaf layout: one leaf block at logical 0, values inline.
             if !extents.iter().any(|extent| extent.file_offset == 0) {
                 let allocation = self
                     .allocator
                     .allocate_blocks(1, ExtentOwner::new(ino, xfs_rs::XFS_RMAP_OFF_ATTR_FORK))?;
                 let block = allocation.to_absolute_block(self.superblock.ag_blocks)?;
                 Self::attr_map_insert(&mut extents, 0, block)?;
+            }
+            // Move large inline values to remote blocks.
+            let inline_limit = block_size.saturating_sub(256);
+            let mut next_logical = extents
+                .iter()
+                .map(|extent| extent.file_offset + u64::from(extent.block_count))
+                .max()
+                .unwrap_or(1)
+                .max(1);
+            for entry in &mut entries {
+                if entry.remote.is_none() && entry.value.len() > inline_limit {
+                    let base = u32::try_from(next_logical).map_err(|_| FsError::NoSpace)?;
+                    let writes =
+                        self.allocate_remote_value(ino, base, &entry.value, &mut extents)?;
+                    for (logical, raw) in writes {
+                        next_logical = next_logical.max(u64::from(logical) + 1);
+                        remote_images.push((logical, raw));
+                    }
+                    entry.remote = Some((
+                        base,
+                        u32::try_from(entry.value.len()).map_err(|_| FsError::FileTooLarge)?,
+                    ));
+                    entry.value.clear();
+                }
             }
             let leaf_block = extents
                 .iter()
@@ -1012,12 +1164,22 @@ impl WriteContext<'_> {
                 .start_block;
             let leaf_attrs: Vec<xfs_rs::attr::LeafAttr> = entries
                 .iter()
-                .map(|entry| xfs_rs::attr::LeafAttr {
-                    name: entry.name.clone(),
-                    flags: entry.flags | xfs_rs::attr::XFS_ATTR_LOCAL,
-                    value: Some(entry.value.clone()),
-                    value_block: 0,
-                    value_len: u32::try_from(entry.value.len()).unwrap_or(u32::MAX),
+                .map(|entry| {
+                    let local = entry.remote.is_none();
+                    xfs_rs::attr::LeafAttr {
+                        name: entry.name.clone(),
+                        flags: entry.flags
+                            | if local {
+                                xfs_rs::attr::XFS_ATTR_LOCAL
+                            } else {
+                                0
+                            },
+                        value: local.then(|| entry.value.clone()),
+                        value_block: entry.remote.map(|remote| remote.0).unwrap_or(0),
+                        value_len: entry.remote.map(|remote| remote.1).unwrap_or_else(|| {
+                            u32::try_from(entry.value.len()).unwrap_or(u32::MAX)
+                        }),
+                    }
                 })
                 .collect();
             let raw_leaf = xfs_rs::attr::serialize_leaf_attrs(
@@ -1029,7 +1191,7 @@ impl WriteContext<'_> {
                 self.superblock.metadata_uuid(),
                 self.journal.current_lsn(),
             )?;
-            leaf_image = Some((leaf_block, raw_leaf));
+            leaf_image = Some((0u64, raw_leaf));
             for extent in &extents {
                 fork_image.extend_from_slice(&extent.to_bytes_checked()?);
             }
@@ -1071,8 +1233,17 @@ impl WriteContext<'_> {
         )?;
 
         let mut batch = WriteBatch::new();
-        if let Some((block, raw)) = leaf_image {
-            let offset = block
+        for (logical, raw) in leaf_image.into_iter().chain(
+            remote_images
+                .into_iter()
+                .map(|(block, raw)| (u64::from(block), raw)),
+        ) {
+            let physical = extents
+                .iter()
+                .find(|extent| extent.contains_file_block(logical))
+                .ok_or(FsError::Corrupted)?
+                .translate(logical)?;
+            let offset = physical
                 .checked_mul(u64::from(self.superblock.block_size))
                 .ok_or(FsError::ArithmeticOverflow)?;
             batch.stage(

@@ -760,6 +760,56 @@ fn xattrs_convert_to_a_leaf_fork_and_back() {
 }
 
 #[test]
+fn remote_xattr_value_larger_than_a_block_round_trips() {
+    let Some(fixture) = fixture_path() else {
+        return;
+    };
+    let temp = tempfile::NamedTempFile::new().unwrap();
+    std::fs::copy(fixture, temp.path()).unwrap();
+    let Some(fs) = open_writable_fixture(temp.path()) else {
+        return;
+    };
+    let root = fs.root_inode();
+    let file = fs.create_file(root, "remote-xattr.txt", 0o644).unwrap();
+    let large: Vec<u8> = (0..9_000).map(|index| (index % 251) as u8).collect();
+    fs.set_xattr(file.ino, "user.large", &large).unwrap();
+    assert_eq!(fs.get_xattr(file.ino, "user.large").unwrap(), large);
+    {
+        let (_, inode, raw, inode_size) = raw_inode(temp.path(), file.ino).unwrap();
+        assert_eq!(inode.core.aformat, xfs_rs::InodeFormat::Extents.to_u8());
+        let fork = inode
+            .core
+            .attr_fork_bytes(&raw, inode_size)
+            .unwrap()
+            .unwrap();
+        let mut blocks = 0u32;
+        for index in 0..inode.core.attr_extent_count() as usize {
+            blocks += xfs_rs::Extent::parse(&fork[index * xfs_rs::Extent::SIZE..])
+                .unwrap()
+                .block_count;
+        }
+        // Leaf plus at least two remote value blocks.
+        assert!(blocks >= 3, "only {blocks} attribute blocks");
+    }
+
+    // Replacing with a small value returns the remote blocks and the folio
+    // converts back to the shortform fork.
+    fs.set_xattr(file.ino, "user.large", b"small").unwrap();
+    assert_eq!(fs.get_xattr(file.ino, "user.large").unwrap(), b"small");
+    assert_eq!(
+        raw_inode(temp.path(), file.ino).unwrap().1.core.aformat,
+        xfs_rs::InodeFormat::Local.to_u8()
+    );
+    fs.remove_xattr(file.ino, "user.large").unwrap();
+    assert_eq!(raw_inode(temp.path(), file.ino).unwrap().1.core.forkoff, 0);
+    fs.shutdown().unwrap();
+    drop(fs);
+
+    let reopened = XfsVfs::read_only(Arc::new(FileDevice::open(temp.path()).unwrap())).unwrap();
+    assert!(reopened.list_xattr(file.ino).unwrap().is_empty());
+}
+
+#[test]
 fn unpinning_the_last_handle_reclaims_an_unlinked_inode() {
     let Some(fixture) = fixture_path() else {
         return;
