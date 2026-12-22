@@ -115,7 +115,30 @@ impl WriteBatch {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.buffers.is_empty()
+        self.buffers.is_empty() && self.inode_items.is_empty()
+    }
+
+    /// Rough number of payload bytes this batch will add to a log record.
+    ///
+    /// Used to keep grouped commits below the single-record budget without
+    /// encoding the record repeatedly. The real encoder remains authoritative.
+    pub(crate) fn approximate_log_bytes(&self) -> usize {
+        let buffers = self
+            .buffers
+            .values()
+            .map(|buffer| buffer.data.len())
+            .sum::<usize>();
+        let inodes = self
+            .inode_items
+            .values()
+            .map(|item| {
+                item.core
+                    .len()
+                    .saturating_add(item.fork.as_ref().map_or(0, Vec::len))
+                    .saturating_add(64)
+            })
+            .sum::<usize>();
+        buffers.saturating_add(inodes)
     }
 
     pub(crate) fn buffer_blocks(&self, block_size: u64) -> impl Iterator<Item = u64> + '_ {

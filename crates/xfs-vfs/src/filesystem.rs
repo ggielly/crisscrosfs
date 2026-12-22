@@ -44,6 +44,10 @@ use crate::{
     writer::{DelallocBudget, PendingWrites, WriteContext, MAX_DELALLOC_BYTES},
 };
 
+/// Payload budget for one grouped flush record. The encoder limit is one
+/// 32 KiB record; leave room for item headers and the transaction header.
+const SYNC_LOG_BUDGET_BYTES: usize = 16 * 1024;
+
 struct PersistentAllocators {
     block: Mutex<BlockAllocator>,
     inode: Mutex<InodeAllocator>,
@@ -427,23 +431,34 @@ impl XfsVfs {
         }
         let locks = self.lock_inodes(&inos)?;
         let _inode_guards: Vec<_> = locks.iter().map(|lock| lock.write()).collect();
-        let mut completed = Vec::with_capacity(inos.len());
-        let mut batch = WriteBatch::new();
+        let mut committed = Vec::with_capacity(inos.len());
         let result = self.mutate_with_writer_locked(|writer| {
+            // One record must hold the whole grouped commit, so flush in
+            // several batches when many inodes are dirty. Each batch stages
+            // its own superblock counters and is independently durable.
+            let mut batch = WriteBatch::new();
+            let mut batch_inodes = Vec::new();
             for &ino in &inos {
                 if let Some(pending) = self.pending_entry(ino) {
                     let pending = pending.lock();
                     writer.stage_delalloc_to_size(ino, &pending, pending.size(), &mut batch)?;
-                    completed.push(ino);
+                    batch_inodes.push(ino);
+                }
+                if batch.approximate_log_bytes() >= SYNC_LOG_BUDGET_BYTES {
+                    writer.commit_delalloc_batch(&mut batch)?;
+                    committed.append(&mut batch_inodes);
+                    batch = WriteBatch::new();
                 }
             }
-            writer.commit_delalloc_batch(&mut batch)?;
+            if !batch.is_empty() {
+                writer.commit_delalloc_batch(&mut batch)?;
+                committed.append(&mut batch_inodes);
+            }
             Ok(())
         });
-        for ino in completed {
-            if result.is_ok() {
-                self.clear_pending_locked(ino);
-            }
+        // Batches that reached the log are durable even if a later one fails.
+        for ino in committed {
+            self.clear_pending_locked(ino);
         }
         result?;
         self.device.flush().map_err(|_| FsError::DiskError)

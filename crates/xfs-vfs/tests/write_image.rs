@@ -633,6 +633,61 @@ fn creating_files_past_the_free_inodes_allocates_a_new_chunk() {
 }
 
 #[test]
+fn many_entries_force_node_directory_and_stay_readable() {
+    let Some(fixture) = fixture_path() else {
+        return;
+    };
+    let temp = tempfile::NamedTempFile::new().unwrap();
+    std::fs::copy(fixture, temp.path()).unwrap();
+    let Some(fs) = open_writable_fixture(temp.path()) else {
+        return;
+    };
+    let bulk = fs.create_directory(fs.root_inode(), "bulk", 0o755).unwrap();
+    // More leaf entries than one LEAF1 block can hold, which forces the
+    // writer to rebuild the directory as a DA-node tree.
+    const COUNT: usize = 520;
+    for index in 0..COUNT {
+        let name = format!("e{index:04}");
+        let file = fs.create_file(bulk.ino, &name, 0o644).unwrap();
+        fs.write(file.ino, 0, name.as_bytes()).unwrap();
+    }
+    println!(
+        "readdir after create: {:?}",
+        fs.readdir(bulk.ino).map(|entries| entries.len())
+    );
+    for index in [0, COUNT / 2, COUNT - 1] {
+        let name = format!("e{index:04}");
+        let ino = fs.lookup(bulk.ino, &name).unwrap().ino;
+        assert_eq!(read_all(&fs, ino, name.len() as u64), name.as_bytes());
+    }
+    assert_eq!(fs.readdir(bulk.ino).unwrap().len(), COUNT);
+
+    // Removing entries from the node directory must keep it consistent.
+    println!(
+        "free before unlink: {:?}",
+        fs.get_volume_info().unwrap().free_bytes
+    );
+    for index in (0..COUNT).step_by(2) {
+        let name = format!("e{index:04}");
+        let ino = fs.lookup(bulk.ino, &name).unwrap().ino;
+        fs.unlink(bulk.ino, &name, ino)
+            .unwrap_or_else(|error| panic!("unlink {name}: {error:?}"));
+    }
+    assert_eq!(fs.readdir(bulk.ino).unwrap().len(), COUNT / 2);
+    fs.sync().unwrap();
+    fs.shutdown().unwrap();
+    drop(fs);
+
+    let reopened = XfsVfs::read_only(Arc::new(FileDevice::open(temp.path()).unwrap())).unwrap();
+    assert_eq!(reopened.readdir(bulk.ino).unwrap().len(), COUNT / 2);
+    for index in (1..COUNT).step_by(2) {
+        let name = format!("e{index:04}");
+        let ino = reopened.lookup(bulk.ino, &name).unwrap().ino;
+        assert_eq!(read_all(&reopened, ino, name.len() as u64), name.as_bytes());
+    }
+}
+
+#[test]
 fn exchange_swaps_entries_and_updates_directory_parents() {
     let Some(fixture) = fixture_path() else {
         return;
