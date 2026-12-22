@@ -66,6 +66,8 @@ pub const XFS_ILOG_DEV: u32 = 0x010;
 pub const XLOG_START_TRANS: u8 = 0x01;
 /// Commit a transaction (`XLOG_COMMIT_TRANS`).
 pub const XLOG_COMMIT_TRANS: u8 = 0x02;
+/// Continue the previous operation in the next record (`XLOG_CONTINUE_TRANS`).
+pub const XLOG_CONTINUE_TRANS: u8 = 0x04;
 /// Mark a clean unmount record (`XLOG_UNMOUNT_TRANS`).
 pub const XLOG_UNMOUNT_TRANS: u8 = 0x20;
 /// Native-endian unmount payload magic (`XLOG_UNMOUNT_TYPE`).
@@ -694,76 +696,13 @@ pub fn encode_transaction(
     tid: u32,
 ) -> FsResult<Vec<u8>> {
     validate_placement(cycle, log_size_bytes, format)?;
-
-    let mut item_ops = 0usize;
-    let mut payload_len = XLOG_OP_HEADER_SIZE
-        .checked_add(XLOG_OP_HEADER_SIZE + XFS_TRANS_HEADER_SIZE)
-        .ok_or(FsError::ArithmeticOverflow)?
-        .checked_add(XLOG_OP_HEADER_SIZE)
-        .ok_or(FsError::ArithmeticOverflow)?;
-
-    for item in &tx.items {
-        let map_size = buffer_map_size(&item.data)?;
-        let blf_size = XFS_BLF_FIXED_SIZE
-            .checked_add(map_size.checked_mul(4).ok_or(FsError::ArithmeticOverflow)?)
-            .ok_or(FsError::ArithmeticOverflow)?;
-        let runs = dirty_runs(item)?;
-        item_ops = item_ops
-            .checked_add(1)
-            .and_then(|value| value.checked_add(runs.len()))
-            .ok_or(FsError::ArithmeticOverflow)?;
-        payload_len = payload_len
-            .checked_add(
-                XLOG_OP_HEADER_SIZE
-                    .checked_add(blf_size)
-                    .ok_or(FsError::ArithmeticOverflow)?,
-            )
-            .ok_or(FsError::ArithmeticOverflow)?;
-        for (_, count) in runs {
-            let bytes = count
-                .checked_mul(XFS_BLF_CHUNK)
-                .ok_or(FsError::ArithmeticOverflow)?;
-            payload_len = payload_len
-                .checked_add(
-                    XLOG_OP_HEADER_SIZE
-                        .checked_add(bytes)
-                        .ok_or(FsError::ArithmeticOverflow)?,
-                )
-                .ok_or(FsError::ArithmeticOverflow)?;
-        }
+    let records = pack_transaction(tx, tid, log_size_bytes)?;
+    if records.len() != 1 {
+        return Err(FsError::NoSpace);
     }
-    for item in &tx.inode_items {
-        let regions = inode_regions(item)?;
-        item_ops = item_ops
-            .checked_add(1)
-            .and_then(|value| value.checked_add(regions.len()))
-            .ok_or(FsError::ArithmeticOverflow)?;
-        payload_len = payload_len
-            .checked_add(
-                XLOG_OP_HEADER_SIZE
-                    .checked_add(XFS_INODE_LOG_FORMAT_SIZE)
-                    .ok_or(FsError::ArithmeticOverflow)?,
-            )
-            .ok_or(FsError::ArithmeticOverflow)?;
-        for region in regions {
-            payload_len = payload_len
-                .checked_add(
-                    XLOG_OP_HEADER_SIZE
-                        .checked_add(region.len())
-                        .ok_or(FsError::ArithmeticOverflow)?,
-                )
-                .ok_or(FsError::ArithmeticOverflow)?;
-        }
-    }
-    let num_logops = u32::try_from(item_ops)
-        .ok()
-        .and_then(|value| value.checked_add(3))
-        .ok_or(FsError::ArithmeticOverflow)?;
-
-    let payload = transaction_payload(tx, tid, payload_len)?;
     finalize_record(
-        &payload,
-        num_logops,
+        &records[0].payload,
+        records[0].num_logops,
         cycle,
         block,
         prev_block,
@@ -771,6 +710,43 @@ pub fn encode_transaction(
         uuid,
         log_size_bytes,
     )
+}
+
+/// Encode one packed record payload at a physical log position.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_record(
+    payload: &LogRecordPayload,
+    cycle: u32,
+    block: u32,
+    prev_block: u32,
+    tail_lsn: u64,
+    uuid: [u8; 16],
+    log_size_bytes: u32,
+    format: u32,
+) -> FsResult<Vec<u8>> {
+    validate_placement(cycle, log_size_bytes, format)?;
+    finalize_record(
+        &payload.payload,
+        payload.num_logops,
+        cycle,
+        block,
+        prev_block,
+        tail_lsn,
+        uuid,
+        log_size_bytes,
+    )
+}
+
+/// Whether `raw` is the single-operation clean-unmount record.
+pub fn is_unmount_record(raw: &[u8], expected_uuid: [u8; 16]) -> FsResult<bool> {
+    let (header, _) = validate_header(raw, expected_uuid)?;
+    if header.h_num_logops != 1 {
+        return Ok(false);
+    }
+    let payload = unpack_payload(raw, header.h_len)?;
+    let mut cursor = 0;
+    let op = next_op(&payload, &mut cursor)?;
+    Ok(op.clientid == XFS_LOG && op.flags == XLOG_UNMOUNT_TRANS && op.data.is_empty())
 }
 
 /// Encode the clean-unmount record written by `xlog_write_unmount_record`.
@@ -872,13 +848,46 @@ pub fn decode_record(raw: &[u8], expected_uuid: [u8; 16]) -> FsResult<DecodedLog
         });
     }
 
-    let start = next_op(&payload, &mut cursor)?;
+    let transaction = decode_transaction_payload(&payload, header.h_num_logops, endian)?;
+    Ok(DecodedLogRecord {
+        h_magicno: header.h_magicno,
+        h_cycle: header.h_cycle,
+        h_version: header.h_version,
+        h_len: header.h_len,
+        h_lsn: header.h_lsn,
+        h_tail_lsn: header.h_tail_lsn,
+        h_crc: header.h_crc,
+        h_prev_block: header.h_prev_block,
+        h_num_logops: header.h_num_logops,
+        h_fmt: header.h_fmt,
+        h_fs_uuid: header.h_fs_uuid,
+        h_size: header.h_size,
+        tid: transaction.tid,
+        committed: true,
+        unmount: false,
+        items: transaction.items,
+        inode_items: transaction.inode_items,
+    })
+}
+
+/// Decode the operation stream of one transaction.
+///
+/// `num_logops` is the number of operations in the stream. For a stream
+/// assembled from several physical records it is the merged operation count,
+/// not one record header's value.
+fn decode_transaction_payload(
+    payload: &[u8],
+    num_logops: u32,
+    endian: ItemEndian,
+) -> FsResult<LogTransaction> {
+    let mut cursor = 0;
+    let start = next_op(payload, &mut cursor)?;
     require_transaction_op(&start, XLOG_START_TRANS)?;
     if !start.data.is_empty() {
         return Err(FsError::Corrupted);
     }
 
-    let trans_op = next_op(&payload, &mut cursor)?;
+    let trans_op = next_op(payload, &mut cursor)?;
     require_transaction_op(&trans_op, 0)?;
     if trans_op.tid != start.tid {
         return Err(FsError::Corrupted);
@@ -894,7 +903,7 @@ pub fn decode_record(raw: &[u8], expected_uuid: [u8; 16]) -> FsResult<DecodedLog
     let mut inode_items = Vec::new();
     let mut regions_total = 3usize;
     for _ in 0..item_count {
-        let format_op = next_op(&payload, &mut cursor)?;
+        let format_op = next_op(payload, &mut cursor)?;
         require_transaction_op(&format_op, 0)?;
         if format_op.tid != start.tid {
             return Err(FsError::Corrupted);
@@ -905,8 +914,7 @@ pub fn decode_record(raw: &[u8], expected_uuid: [u8; 16]) -> FsResult<DecodedLog
         let item_type = read_u16(format_op.data, 0, endian);
         match item_type {
             XFS_LI_BUF => {
-                let (item, regions) =
-                    decode_buffer_item(&format_op, &payload, &mut cursor, endian)?;
+                let (item, regions) = decode_buffer_item(&format_op, payload, &mut cursor, endian)?;
                 regions_total = regions_total
                     .checked_add(regions)
                     .ok_or(FsError::ArithmeticOverflow)?;
@@ -914,7 +922,7 @@ pub fn decode_record(raw: &[u8], expected_uuid: [u8; 16]) -> FsResult<DecodedLog
                 items.push(item);
             }
             XFS_LI_INODE => {
-                let (item, regions) = decode_inode_item(&format_op, &payload, &mut cursor, endian)?;
+                let (item, regions) = decode_inode_item(&format_op, payload, &mut cursor, endian)?;
                 regions_total = regions_total
                     .checked_add(regions)
                     .ok_or(FsError::ArithmeticOverflow)?;
@@ -927,35 +935,140 @@ pub fn decode_record(raw: &[u8], expected_uuid: [u8; 16]) -> FsResult<DecodedLog
         }
     }
 
-    let commit = next_op(&payload, &mut cursor)?;
+    let commit = next_op(payload, &mut cursor)?;
     require_transaction_op(&commit, XLOG_COMMIT_TRANS)?;
     if commit.tid != start.tid
         || !commit.data.is_empty()
-        || regions_total != header.h_num_logops as usize
+        || regions_total != num_logops as usize
         || payload[cursor..].iter().any(|&byte| byte != 0)
     {
         return Err(FsError::Corrupted);
     }
-
-    Ok(DecodedLogRecord {
-        h_magicno: header.h_magicno,
-        h_cycle: header.h_cycle,
-        h_version: header.h_version,
-        h_len: header.h_len,
-        h_lsn: header.h_lsn,
-        h_tail_lsn: header.h_tail_lsn,
-        h_crc: header.h_crc,
-        h_prev_block: header.h_prev_block,
-        h_num_logops: header.h_num_logops,
-        h_fmt: header.h_fmt,
-        h_fs_uuid: header.h_fs_uuid,
-        h_size: header.h_size,
+    Ok(LogTransaction {
         tid: start.tid,
-        committed: true,
-        unmount: false,
         items,
         inode_items,
     })
+}
+
+/// Transactions completed by one physical record during recovery.
+#[derive(Debug, Default)]
+pub struct RecoveredRecord {
+    pub transactions: Vec<LogTransaction>,
+    pub unmount: bool,
+}
+
+/// Merges the operation streams of consecutive physical records.
+///
+/// A transaction may span several records. Operations are concatenated in
+/// order, and `XLOG_CONTINUE_TRANS` fragments are appended to the operation
+/// they continue, so the merged stream can be decoded by
+/// [`decode_transaction_payload`].
+#[derive(Debug, Default)]
+pub struct LogTransactionAssembler {
+    pending: Option<PendingOpStream>,
+}
+
+#[derive(Debug)]
+struct PendingOpStream {
+    tid: u32,
+    ops: Vec<OwnedOp>,
+}
+
+impl LogTransactionAssembler {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Transaction ID of the incomplete stream, if any.
+    pub fn pending_tid(&self) -> Option<u32> {
+        self.pending.as_ref().map(|pending| pending.tid)
+    }
+
+    /// Feed one complete physical record and return the transactions it
+    /// completed.
+    pub fn process_record(
+        &mut self,
+        raw: &[u8],
+        expected_uuid: [u8; 16],
+    ) -> FsResult<RecoveredRecord> {
+        let (header, endian) = validate_header(raw, expected_uuid)?;
+        let payload = unpack_payload(raw, header.h_len)?;
+        let mut recovered = RecoveredRecord::default();
+        if header.h_num_logops == 1 {
+            let mut probe = 0;
+            let op = next_op(&payload, &mut probe)?;
+            if op.clientid == XFS_LOG && op.flags == XLOG_UNMOUNT_TRANS && op.data.is_empty() {
+                if self.pending.is_some() {
+                    return Err(FsError::Corrupted);
+                }
+                recovered.unmount = true;
+                return Ok(recovered);
+            }
+        }
+        let mut cursor = 0;
+
+        for _ in 0..header.h_num_logops {
+            let op = next_op(&payload, &mut cursor)?;
+            if op.flags & XLOG_CONTINUE_TRANS != 0 {
+                let pending = self.pending.as_mut().ok_or(FsError::Corrupted)?;
+                if op.tid != pending.tid {
+                    return Err(FsError::Corrupted);
+                }
+                let last = pending.ops.last_mut().ok_or(FsError::Corrupted)?;
+                last.data.extend_from_slice(op.data);
+                continue;
+            }
+            if op.flags & XLOG_START_TRANS != 0 {
+                if self.pending.is_some() {
+                    return Err(FsError::Corrupted);
+                }
+                self.pending = Some(PendingOpStream {
+                    tid: op.tid,
+                    ops: Vec::new(),
+                });
+            }
+            let pending = self.pending.as_mut().ok_or(FsError::Corrupted)?;
+            if op.tid != pending.tid {
+                return Err(FsError::Corrupted);
+            }
+            pending.ops.push(OwnedOp {
+                data: op.data.to_vec(),
+                clientid: op.clientid,
+                flags: op.flags & !XLOG_CONTINUE_TRANS,
+            });
+            if op.flags & XLOG_COMMIT_TRANS != 0 {
+                let pending = self.pending.take().expect("checked above");
+                recovered.transactions.push(Self::finish(pending, endian)?);
+            }
+        }
+        if payload[cursor..].iter().any(|&byte| byte != 0) {
+            return Err(FsError::Corrupted);
+        }
+        Ok(recovered)
+    }
+
+    fn finish(pending: PendingOpStream, endian: ItemEndian) -> FsResult<LogTransaction> {
+        let mut payload = Vec::new();
+        for op in &pending.ops {
+            let mut header = [0u8; XLOG_OP_HEADER_SIZE];
+            header[0..4].copy_from_slice(&pending.tid.to_be_bytes());
+            header[4..8].copy_from_slice(
+                &u32::try_from(op.data.len())
+                    .map_err(|_| FsError::FileTooLarge)?
+                    .to_be_bytes(),
+            );
+            header[8] = op.clientid;
+            header[9] = op.flags;
+            payload.extend_from_slice(&header);
+            payload.extend_from_slice(&op.data);
+        }
+        decode_transaction_payload(
+            &payload,
+            u32::try_from(pending.ops.len()).map_err(|_| FsError::FileTooLarge)?,
+            endian,
+        )
+    }
 }
 
 /// Validate and decode only the physical record header.
@@ -1109,41 +1222,48 @@ fn dirty_runs(item: &LogBufferItem) -> FsResult<Vec<(usize, usize)>> {
     Ok(runs)
 }
 
-fn transaction_payload(tx: &LogTransaction, tid: u32, payload_len: usize) -> FsResult<Vec<u8>> {
-    let mut payload = zeroed_vec(payload_len)?;
-    let mut cursor = 0;
+/// One operation of a transaction payload, before it is split across records.
+#[derive(Debug)]
+struct OwnedOp {
+    data: Vec<u8>,
+    clientid: u8,
+    flags: u8,
+}
 
-    write_op_header(
-        &mut payload,
-        &mut cursor,
-        tid,
-        0,
-        XFS_TRANSACTION,
-        XLOG_START_TRANS,
-    );
+/// One encoded record payload, ready for [`finalize_record`].
+#[derive(Debug, Clone)]
+pub struct LogRecordPayload {
+    pub payload: Vec<u8>,
+    pub num_logops: u32,
+}
 
-    write_op_header(
-        &mut payload,
-        &mut cursor,
-        tid,
-        XFS_TRANS_HEADER_SIZE as u32,
-        XFS_TRANSACTION,
-        0,
-    );
-    payload[cursor..cursor + 4].copy_from_slice(&XFS_TRANS_HEADER_MAGIC.to_ne_bytes());
-    payload[cursor + 4..cursor + 8].copy_from_slice(&XFS_TRANS_CHECKPOINT.to_ne_bytes());
-    payload[cursor + 8..cursor + 12].copy_from_slice(&tx.tid.to_ne_bytes());
+/// Build the operation stream of one checkpoint transaction.
+fn transaction_ops(tx: &LogTransaction) -> FsResult<Vec<OwnedOp>> {
+    let mut ops: Vec<OwnedOp> = Vec::new();
+    let mut push = |data: Vec<u8>, clientid: u8, flags: u8| {
+        ops.push(OwnedOp {
+            data,
+            clientid,
+            flags,
+        });
+    };
+    push(Vec::new(), XFS_TRANSACTION, XLOG_START_TRANS);
+
+    let mut trans = vec![0u8; XFS_TRANS_HEADER_SIZE];
+    trans[0..4].copy_from_slice(&XFS_TRANS_HEADER_MAGIC.to_ne_bytes());
+    trans[4..8].copy_from_slice(&XFS_TRANS_CHECKPOINT.to_ne_bytes());
+    trans[8..12].copy_from_slice(&tx.tid.to_ne_bytes());
     let item_count = tx
         .items
         .len()
         .checked_add(tx.inode_items.len())
         .ok_or(FsError::ArithmeticOverflow)?;
-    payload[cursor + 12..cursor + 16].copy_from_slice(
+    trans[12..16].copy_from_slice(
         &u32::try_from(item_count)
             .map_err(|_| FsError::FileTooLarge)?
             .to_ne_bytes(),
     );
-    cursor += XFS_TRANS_HEADER_SIZE;
+    push(trans, XFS_TRANSACTION, 0);
 
     for item in &tx.items {
         if item.block_num > i64::MAX as u64 {
@@ -1162,50 +1282,29 @@ fn transaction_payload(tx: &LogTransaction, tid: u32, payload_len: usize) -> FsR
                 0
             };
 
-        write_op_header(
-            &mut payload,
-            &mut cursor,
-            tid,
-            blf_bytes as u32,
-            XFS_TRANSACTION,
-            0,
-        );
-        let blf = cursor;
-        payload[blf..blf + 2].copy_from_slice(&XFS_LI_BUF.to_ne_bytes());
-        payload[blf + 2..blf + 4].copy_from_slice(&blf_size.to_ne_bytes());
-        payload[blf + 4..blf + 6].copy_from_slice(&flags.to_ne_bytes());
-        payload[blf + 6..blf + 8].copy_from_slice(&blf_len_u16.to_ne_bytes());
-        payload[blf + 8..blf + 16].copy_from_slice(&(item.block_num as i64).to_ne_bytes());
-        payload[blf + 16..blf + 20].copy_from_slice(&(map_size as u32).to_ne_bytes());
-
+        let mut blf = vec![0u8; blf_bytes];
+        blf[0..2].copy_from_slice(&XFS_LI_BUF.to_ne_bytes());
+        blf[2..4].copy_from_slice(&blf_size.to_ne_bytes());
+        blf[4..6].copy_from_slice(&flags.to_ne_bytes());
+        blf[6..8].copy_from_slice(&blf_len_u16.to_ne_bytes());
+        blf[8..16].copy_from_slice(&(item.block_num as i64).to_ne_bytes());
+        blf[16..20].copy_from_slice(&(map_size as u32).to_ne_bytes());
         let chunks = dirty_chunks(item)?;
         for &chunk in &chunks {
             let word = chunk / XFS_BLF_BITS_PER_WORD;
             let bit = chunk % XFS_BLF_BITS_PER_WORD;
-            let at = blf + XFS_BLF_FIXED_SIZE + word * 4;
-            let mut bitmap = u32::from_ne_bytes(
-                payload[at..at + 4]
-                    .try_into()
-                    .map_err(|_| FsError::Corrupted)?,
-            );
+            let at = XFS_BLF_FIXED_SIZE + word * 4;
+            let mut bitmap =
+                u32::from_ne_bytes(blf[at..at + 4].try_into().map_err(|_| FsError::Corrupted)?);
             bitmap |= 1u32 << bit;
-            payload[at..at + 4].copy_from_slice(&bitmap.to_ne_bytes());
+            blf[at..at + 4].copy_from_slice(&bitmap.to_ne_bytes());
         }
-        cursor += blf_bytes;
+        push(blf, XFS_TRANSACTION, 0);
 
         for (first, count) in runs {
             let bytes = count * XFS_BLF_CHUNK;
             let start = first * XFS_BLF_CHUNK;
-            write_op_header(
-                &mut payload,
-                &mut cursor,
-                tid,
-                bytes as u32,
-                XFS_TRANSACTION,
-                0,
-            );
-            payload[cursor..cursor + bytes].copy_from_slice(&item.data[start..start + bytes]);
-            cursor += bytes;
+            push(item.data[start..start + bytes].to_vec(), XFS_TRANSACTION, 0);
         }
     }
 
@@ -1218,54 +1317,122 @@ fn transaction_payload(tx: &LogTransaction, tid: u32, payload_len: usize) -> FsR
         }
         let regions = inode_regions(item)?;
         let size = u16::try_from(regions.len() + 1).map_err(|_| FsError::InvalidArgument)?;
-        write_op_header(
-            &mut payload,
-            &mut cursor,
-            tid,
-            XFS_INODE_LOG_FORMAT_SIZE as u32,
-            XFS_TRANSACTION,
-            0,
-        );
-        let at = cursor;
-        payload[at..at + 2].copy_from_slice(&XFS_LI_INODE.to_ne_bytes());
-        payload[at + 2..at + 4].copy_from_slice(&size.to_ne_bytes());
-        payload[at + 4..at + 8].copy_from_slice(&item.fields.to_ne_bytes());
-        payload[at + 8..at + 10].copy_from_slice(&0u16.to_ne_bytes());
-        payload[at + 10..at + 12].copy_from_slice(&item.dsize.to_ne_bytes());
-        payload[at + 12..at + 16].fill(0);
-        payload[at + 16..at + 24].copy_from_slice(&item.ino.to_ne_bytes());
-        payload[at + 24..at + 28].copy_from_slice(&item.device.to_ne_bytes());
-        payload[at + 28..at + 40].fill(0);
-        payload[at + 40..at + 48].copy_from_slice(&(item.block_num as i64).to_ne_bytes());
-        payload[at + 48..at + 52].copy_from_slice(&(item.buffer_len as i32).to_ne_bytes());
-        payload[at + 52..at + 56].copy_from_slice(&(item.boffset as i32).to_ne_bytes());
-        cursor += XFS_INODE_LOG_FORMAT_SIZE;
+        let mut format = vec![0u8; XFS_INODE_LOG_FORMAT_SIZE];
+        format[0..2].copy_from_slice(&XFS_LI_INODE.to_ne_bytes());
+        format[2..4].copy_from_slice(&size.to_ne_bytes());
+        format[4..8].copy_from_slice(&item.fields.to_ne_bytes());
+        format[8..10].copy_from_slice(&0u16.to_ne_bytes());
+        format[10..12].copy_from_slice(&item.dsize.to_ne_bytes());
+        format[16..24].copy_from_slice(&item.ino.to_ne_bytes());
+        format[24..28].copy_from_slice(&item.device.to_ne_bytes());
+        format[40..48].copy_from_slice(&(item.block_num as i64).to_ne_bytes());
+        format[48..52].copy_from_slice(&(item.buffer_len as i32).to_ne_bytes());
+        format[52..56].copy_from_slice(&(item.boffset as i32).to_ne_bytes());
+        push(format, XFS_TRANSACTION, 0);
         for region in regions {
-            write_op_header(
-                &mut payload,
-                &mut cursor,
-                tid,
-                u32::try_from(region.len()).map_err(|_| FsError::FileTooLarge)?,
-                XFS_TRANSACTION,
-                0,
-            );
-            payload[cursor..cursor + region.len()].copy_from_slice(region);
-            cursor += region.len();
+            push(region.to_vec(), XFS_TRANSACTION, 0);
         }
     }
 
-    write_op_header(
-        &mut payload,
-        &mut cursor,
-        tid,
-        0,
-        XFS_TRANSACTION,
-        XLOG_COMMIT_TRANS,
-    );
-    debug_assert_eq!(cursor, payload.len());
-    Ok(payload)
+    push(Vec::new(), XFS_TRANSACTION, XLOG_COMMIT_TRANS);
+    Ok(ops)
 }
 
+/// Split a transaction into record payloads that each fit `log_size_bytes`.
+///
+/// Operations are kept whole when they fit an empty record. Only an operation
+/// larger than a record is split, and its continuation carries
+/// `XLOG_CONTINUE_TRANS` so recovery can append the fragments.
+pub fn pack_transaction(
+    tx: &LogTransaction,
+    tid: u32,
+    log_size_bytes: u32,
+) -> FsResult<Vec<LogRecordPayload>> {
+    let capacity = (log_size_bytes as usize)
+        .checked_sub(XLOG_HEADER_SIZE)
+        .ok_or(FsError::NotSupported)?;
+    if capacity < XLOG_OP_HEADER_SIZE * 2 {
+        return Err(FsError::NotSupported);
+    }
+    let mut queue: std::collections::VecDeque<OwnedOp> = transaction_ops(tx)?.into();
+    let mut records = Vec::new();
+    while !queue.is_empty() {
+        let mut payload = Vec::with_capacity(capacity.min(64 * 1024));
+        let mut num_logops = 0u32;
+        while let Some(front) = queue.front_mut() {
+            let remaining = capacity.saturating_sub(payload.len());
+            let needed = XLOG_OP_HEADER_SIZE
+                .checked_add(front.data.len())
+                .ok_or(FsError::ArithmeticOverflow)?;
+            if needed <= remaining {
+                let op = queue.pop_front().expect("front exists");
+                let mut at = payload.len();
+                payload.resize(at + XLOG_OP_HEADER_SIZE, 0);
+                payload.resize(at + XLOG_OP_HEADER_SIZE, 0);
+                write_op_header(
+                    &mut payload,
+                    &mut at,
+                    tid,
+                    u32::try_from(op.data.len()).map_err(|_| FsError::FileTooLarge)?,
+                    op.clientid,
+                    op.flags,
+                );
+                payload.extend_from_slice(&op.data);
+                num_logops = num_logops
+                    .checked_add(1)
+                    .ok_or(FsError::ArithmeticOverflow)?;
+                continue;
+            }
+            if !payload.is_empty() {
+                // Start a fresh record instead of splitting at an awkward
+                // boundary.
+                break;
+            }
+            let available = remaining
+                .checked_sub(XLOG_OP_HEADER_SIZE)
+                .ok_or(FsError::NoSpace)?;
+            if available == 0 {
+                return Err(FsError::NoSpace);
+            }
+            let mut op = queue.pop_front().expect("front exists");
+            let fragment: Vec<u8> = op.data.drain(..available).collect();
+            let mut at = payload.len();
+            payload.resize(at + XLOG_OP_HEADER_SIZE, 0);
+            write_op_header(
+                &mut payload,
+                &mut at,
+                tid,
+                u32::try_from(fragment.len()).map_err(|_| FsError::FileTooLarge)?,
+                op.clientid,
+                op.flags,
+            );
+            payload.extend_from_slice(&fragment);
+            num_logops = num_logops
+                .checked_add(1)
+                .ok_or(FsError::ArithmeticOverflow)?;
+            op.flags = XLOG_CONTINUE_TRANS;
+            queue.push_front(op);
+            break;
+        }
+        if num_logops == 0 {
+            return Err(FsError::NoSpace);
+        }
+        let padded = payload
+            .len()
+            .checked_add(XLOG_HEADER_SIZE - 1)
+            .map(|value| value / XLOG_HEADER_SIZE * XLOG_HEADER_SIZE)
+            .ok_or(FsError::ArithmeticOverflow)?;
+        if padded > capacity {
+            return Err(FsError::NoSpace);
+        }
+        payload.resize(padded, 0);
+        records.push(LogRecordPayload {
+            payload,
+            num_logops,
+        });
+    }
+    Ok(records)
+}
 #[allow(clippy::too_many_arguments)]
 fn finalize_record(
     payload: &[u8],
@@ -2181,5 +2348,95 @@ mod tests {
             ),
             Err(FsError::InvalidArgument)
         ));
+    }
+
+    /// Frame packed payloads as consecutive physical records.
+    fn frame_all(records: &[LogRecordPayload], iclog_size: u32) -> Vec<Vec<u8>> {
+        let mut cycle = CYCLE;
+        let mut block = BLOCK;
+        let mut previous = PREV_BLOCK;
+        let mut output = Vec::new();
+        for record in records {
+            let raw = finalize_record(
+                &record.payload,
+                record.num_logops,
+                cycle,
+                block,
+                previous,
+                TAIL_LSN,
+                UUID,
+                iclog_size,
+            )
+            .expect("record fits");
+            previous = block;
+            block += u32::try_from(raw.len() / XLOG_HEADER_SIZE).unwrap();
+            if block >= 512 {
+                block = 0;
+                cycle += 1;
+            }
+            output.push(raw);
+        }
+        output
+    }
+
+    fn assemble(records: &[Vec<u8>]) -> Vec<LogTransaction> {
+        let mut assembler = LogTransactionAssembler::new();
+        let mut transactions = Vec::new();
+        for (index, raw) in records.iter().enumerate() {
+            let recovered = assembler
+                .process_record(raw, UUID)
+                .unwrap_or_else(|error| panic!("record {index}: {error:?}"));
+            assert!(!recovered.unmount);
+            transactions.extend(recovered.transactions);
+        }
+        assert!(assembler.pending_tid().is_none());
+        transactions
+    }
+
+    #[test]
+    fn transaction_larger_than_one_record_round_trips() {
+        let items: Vec<_> = (0..100)
+            .map(|index| item(index, 512, index as u8))
+            .collect();
+        let tx = LogTransaction {
+            tid: TID,
+            items: items.clone(),
+            inode_items: Vec::new(),
+        };
+        let records = pack_transaction(&tx, TID, ICLOG_SIZE).unwrap();
+        assert!(records.len() > 1, "transaction must span several records");
+        let recovered = assemble(&frame_all(&records, ICLOG_SIZE));
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].items.len(), items.len());
+        for (got, expected) in recovered[0].items.iter().zip(&items) {
+            assert_eq!(got.block_num, expected.block_num);
+            assert_eq!(got.data, expected.data);
+            assert_eq!(got.dirty_chunks.len(), expected.data.len() / XFS_BLF_CHUNK);
+        }
+    }
+
+    #[test]
+    fn continued_operation_fragments_are_merged() {
+        const SMALL_ICLOG: u32 = 4096;
+        let items = vec![item(3, 4096, 0x5A)];
+        let tx = LogTransaction {
+            tid: TID,
+            items: items.clone(),
+            inode_items: Vec::new(),
+        };
+        let records = pack_transaction(&tx, TID, SMALL_ICLOG).unwrap();
+        assert!(records.len() > 1);
+        // Some record must start with the continuation of the split op.
+        assert!(
+            records
+                .iter()
+                .skip(1)
+                .any(|record| record.payload[9] & XLOG_CONTINUE_TRANS != 0),
+            "expected an XLOG_CONTINUE_TRANS fragment"
+        );
+        let recovered = assemble(&frame_all(&records, SMALL_ICLOG));
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].items.len(), 1);
+        assert_eq!(recovered[0].items[0].data, items[0].data);
     }
 }

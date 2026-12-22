@@ -12,10 +12,11 @@ use std::{collections::BTreeMap, sync::Arc};
 use fs_abstraction::{BlockDevice, FsError, FsResult};
 use xfs_rs::{
     log_format::{
-        decode_record,
         decode_record_header,
-        encode_transaction,
+        encode_record,
         encode_unmount_record,
+        is_unmount_record,
+        pack_transaction,
         LogBufferItem,
         LogRecordHeader,
         LogTransaction,
@@ -43,7 +44,7 @@ const MAX_RECORD_BYTES: u32 = XLOG_HEADER_SIZE as u32 + DEFAULT_ICLOG_SIZE;
 struct PositionedRecord {
     block: u32,
     header: LogRecordHeader,
-    decoded: Option<xfs_rs::log_format::DecodedLogRecord>,
+    raw: Vec<u8>,
 }
 
 /// Manages the single internal XFS log.
@@ -137,9 +138,12 @@ impl Journal {
             .collect();
         let last = current.last().ok_or(FsError::Corrupted)?;
 
-        let last_unmount = current
-            .iter()
-            .rposition(|record| record.decoded.as_ref().is_some_and(|item| item.unmount));
+        let mut last_unmount = None;
+        for (index, record) in current.iter().enumerate() {
+            if is_unmount_record(&record.raw, self.superblock.uuid)? {
+                last_unmount = Some(index);
+            }
+        }
         if current.len() != total_records && last_unmount.is_none() {
             // Records from an older log cycle are still active (the log wrapped
             // without a clean unmount). Replaying across the wrap needs the
@@ -171,16 +175,28 @@ impl Journal {
                 return Err(FsError::Corrupted);
             }
         }
+
+        let mut assembler = xfs_rs::log_format::LogTransactionAssembler::new();
+        let mut max_tid: Option<u32> = None;
         for record in replay {
-            match &record.decoded {
-                Some(decoded) if decoded.committed => {
-                    self.apply_items(&decoded.items, &decoded.inode_items, record.header.h_lsn)?
-                }
-                Some(_) => {}
-                None => {
-                    return Err(FsError::NotSupported);
-                }
+            if record.header.h_fmt != Self::native_format() {
+                return Err(FsError::NotSupported);
             }
+            let recovered = assembler.process_record(&record.raw, self.superblock.uuid)?;
+            if recovered.unmount {
+                continue;
+            }
+            for transaction in recovered.transactions {
+                max_tid = Some(max_tid.map_or(transaction.tid, |tid| tid.max(transaction.tid)));
+                self.apply_items(
+                    &transaction.items,
+                    &transaction.inode_items,
+                    record.header.h_lsn,
+                )?;
+            }
+        }
+        if let Some(tid) = assembler.pending_tid() {
+            max_tid = Some(max_tid.map_or(tid, |current| current.max(tid)));
         }
         self.device.flush().map_err(|_| FsError::DiskError)?;
 
@@ -190,13 +206,7 @@ impl Journal {
         self.prev_block = last.block;
         self.tail_lsn = tail_lsn;
         self.iclog_size = last.header.h_size;
-        self.next_tid = current
-            .iter()
-            .filter_map(|record| record.decoded.as_ref())
-            .map(|record| record.tid)
-            .max()
-            .unwrap_or(0)
-            .wrapping_add(1);
+        self.next_tid = max_tid.unwrap_or(0).wrapping_add(1);
         Ok(())
     }
 
@@ -273,33 +283,60 @@ impl Journal {
             items,
             inode_items,
         };
-        let build = |cycle: u32, block: u32| {
-            encode_transaction(
-                &tx,
+        let payloads = pack_transaction(&tx, tid, self.iclog_size)?;
+        let mut framed = Vec::with_capacity(payloads.len());
+        let mut cycle = self.cycle;
+        let mut block = self.head_block;
+        let mut prev = self.prev_block;
+        for payload in &payloads {
+            let record_blocks = u32::try_from(
+                (XLOG_HEADER_SIZE + payload.payload.len()) / BASIC_BLOCK_SIZE as usize,
+            )
+            .map_err(|_| FsError::ArithmeticOverflow)?;
+            if u64::from(block) + u64::from(record_blocks) > u64::from(self.log_basic_blocks) {
+                cycle = cycle.wrapping_add(1);
+                if cycle == 0 || cycle == XLOG_HEADER_MAGIC {
+                    return Err(FsError::NotSupported);
+                }
+                block = 0;
+            }
+            let raw = encode_record(
+                payload,
                 cycle,
                 block,
-                self.prev_block,
+                prev,
                 self.tail_lsn,
                 self.superblock.uuid,
                 self.iclog_size,
                 Self::native_format(),
-                tid,
-            )
-        };
-        let (cycle, start_block, record) = self.frame_record(build)?;
-        let record_blocks = u32::try_from(record.len() as u64 / BASIC_BLOCK_SIZE)
-            .map_err(|_| FsError::ArithmeticOverflow)?;
+            )?;
+            framed.push((cycle, block, record_blocks, raw));
+            prev = block;
+            match block.checked_add(record_blocks) {
+                Some(next) if next < self.log_basic_blocks => block = next,
+                _ => {
+                    cycle = cycle.wrapping_add(1);
+                    if cycle == 0 || cycle == XLOG_HEADER_MAGIC {
+                        return Err(FsError::NotSupported);
+                    }
+                    block = 0;
+                }
+            }
+        }
+        let (first_cycle, first_block, ..) = framed.first().ok_or(FsError::InvalidArgument)?;
+        let lsn = (u64::from(*first_cycle) << 32) | u64::from(*first_block);
 
-        let lsn = (u64::from(cycle) << 32) | u64::from(start_block);
-        let offset = self
-            .log_start_bytes
-            .checked_add(u64::from(start_block) * BASIC_BLOCK_SIZE)
-            .ok_or(FsError::ArithmeticOverflow)?;
-        if let Err(error) =
-            write_exact_at(self.device.as_ref(), offset, &record, self.filesystem_size)
-        {
-            self.poisoned = true;
-            return Err(error);
+        for (_, record_block, _, record) in &framed {
+            let offset = self
+                .log_start_bytes
+                .checked_add(u64::from(*record_block) * BASIC_BLOCK_SIZE)
+                .ok_or(FsError::ArithmeticOverflow)?;
+            if let Err(error) =
+                write_exact_at(self.device.as_ref(), offset, record, self.filesystem_size)
+            {
+                self.poisoned = true;
+                return Err(error);
+            }
         }
         if self.device.flush().is_err() {
             self.poisoned = true;
@@ -315,7 +352,9 @@ impl Journal {
             return Err(FsError::DiskError);
         }
 
-        self.advance(cycle, start_block, record_blocks, tid);
+        let (last_cycle, last_block, last_blocks, _) =
+            framed.last().ok_or(FsError::InvalidArgument)?;
+        self.advance(*last_cycle, *last_block, *last_blocks, tid);
         Ok(lsn)
     }
 
@@ -476,16 +515,7 @@ impl Journal {
                     continue;
                 }
             };
-            let decoded = if header.h_fmt == Self::native_format() {
-                decode_record(&raw, self.superblock.uuid).ok()
-            } else {
-                None
-            };
-            records.push(PositionedRecord {
-                block,
-                header,
-                decoded,
-            });
+            records.push(PositionedRecord { block, header, raw });
 
             block += record_blocks;
         }
@@ -514,9 +544,12 @@ impl Journal {
             .iter()
             .filter(|record| record.header.h_cycle == last.header.h_cycle)
             .collect();
-        let last_unmount = current
-            .iter()
-            .rposition(|record| record.decoded.as_ref().is_some_and(|item| item.unmount));
+        let mut last_unmount = None;
+        for (index, record) in current.iter().enumerate() {
+            if is_unmount_record(&record.raw, self.superblock.uuid)? {
+                last_unmount = Some(index);
+            }
+        }
         Ok(current.len() > last_unmount.map_or(0, |index| index + 1))
     }
 
@@ -595,7 +628,7 @@ mod tests {
     };
 
     use fs_abstraction::BlockDevice;
-    use xfs_rs::log_format::{LogBufferType, XLOG_FMT_LINUX_LE};
+    use xfs_rs::log_format::{encode_transaction, LogBufferType, XLOG_FMT_LINUX_LE};
 
     use super::*;
 
@@ -936,7 +969,7 @@ mod tests {
 
         let records = journal.scan().unwrap();
         assert_eq!(records.len(), 1);
-        let decoded = records[0].decoded.as_ref().unwrap();
+        let decoded = xfs_rs::log_format::decode_record(&records[0].raw, [0xA5; 16]).unwrap();
         assert_eq!(decoded.tid, first_tid);
         assert_eq!(decoded.items.len(), 2);
         drop(journal);
@@ -947,6 +980,41 @@ mod tests {
         let data = device.data.lock().unwrap();
         assert_eq!(&data[20 * 512..21 * 512], &[0xA1; 512]);
         assert_eq!(&data[21 * 512..22 * 512], &[0xB2; 512]);
+    }
+
+    #[test]
+    fn group_commit_larger_than_one_record_is_recovered() {
+        let device = Device::new();
+        let superblock = superblock();
+        let mut journal = Journal::new(device.clone(), superblock.clone()).unwrap();
+        let items: Vec<LogBufferItem> = (0..100u64)
+            .map(|index| LogBufferItem {
+                block_num: 20 + index,
+                data: vec![index as u8; 512],
+                buffer_type: LogBufferType::Btree,
+                inode_buffer: false,
+                dirty_chunks: Vec::new(),
+            })
+            .collect();
+        let tid = journal.next_tid;
+        journal
+            .commit_group(vec![PreparedTransaction::new(items.clone(), Vec::new())])
+            .unwrap();
+        let records = journal.scan().unwrap();
+        assert!(
+            records.len() > 1,
+            "a >32 KiB transaction must span several records"
+        );
+        drop(journal);
+
+        let mut reopened = Journal::new(device.clone(), superblock).unwrap();
+        reopened.recover().unwrap();
+        assert_eq!(reopened.next_tid, tid + 1);
+        let data = device.data.lock().unwrap();
+        for (index, item) in items.iter().enumerate() {
+            let start = item.block_num as usize * 512;
+            assert_eq!(&data[start..start + 512], &item.data, "item {index}");
+        }
     }
 
     #[test]

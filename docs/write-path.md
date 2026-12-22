@@ -88,9 +88,12 @@ items up to the last clean-unmount record, and refuses active logs that wrapped
 without a clean unmount instead of replaying a partial range. Read-only mounts
 never replay; they only warn when replay would be needed.
 
-Not implemented: multi-record transaction continuation, `XFS_BLF_INODE_BUF`
-next-unlinked processing, the cancellation table, and per-item on-disk LSN
-comparison.
+A transaction that does not fit one record is written as several records;
+operations are merged across them and `XLOG_CONTINUE_TRANS` fragments are
+appended to the operation they continue before decoding.
+
+Not implemented: `XFS_BLF_INODE_BUF` next-unlinked processing, the cancellation
+table, and per-item on-disk LSN comparison.
 
 ## Testing
 

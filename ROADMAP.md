@@ -1,6 +1,6 @@
 # CrissCrossFS Implementation Roadmap
 
-> **Version**: 6.4
+> **Version**: 6.5
 > **Last Updated**: 2026-12-22
 > **Overall Status**: 🚧 Experimental read/write image support
 
@@ -45,6 +45,7 @@ fs-abstraction → xfs-rs → xfs-vfs → fs-winfsp-glue
 
 - [x] Real XFS log-v2 record encoding, CRC32C, commit records, and unmount records
 - [x] Logical inode log items with native-endian core and data-fork regions
+- [x] Multi-record transactions with `XLOG_CONTINUE_TRANS` fragments, reassembled during recovery
 - [x] Recovery scanning and replay of committed buffer and inode items
 - [x] Partial-buffer dirty bitmaps (128-byte chunks)
 - [x] Tail advancement after each durable metadata flush
@@ -83,8 +84,7 @@ The writer fails closed for these cases:
 - New chunks are unavailable on allocation groups whose free space cannot satisfy the chunk alignment.
 - Realtime or quota-enabled filesystems and RMAP-backed allocation groups.
 - REFCOUNBT mutation, including shared-refcount and CoW staging extents.
-- A single transaction larger than one 32 KiB log record (grouped flushes are split into several records).
-- Log wrap/checkpointing and multi-record continuation.
+- Recovery across a log wrap without a clean unmount (the driver refuses instead of replaying a partial range).
 - Extended-attribute mutation.
 - Physical-device writes and service auto-mount writes.
 
@@ -129,7 +129,7 @@ The writer fails closed for these cases:
 1. Add integration coverage for new inode-chunk allocation on a writable image (geometry, records, initialization, and AGI/superblock accounting are unit-tested).
 2. Implement RMAP updates or retain explicit rejection.
 3. Add refcount-record mutation and CoW staging only with a complete reflink transaction model.
-4. Implement log wrap/checkpointing and multi-record transactions.
+4. Implement recovery across a log wrap without a clean unmount.
 5. Add attribute-fork mutation only with complete local/remote attribute codecs.
 
 ### Priority 3: hardening and performance
