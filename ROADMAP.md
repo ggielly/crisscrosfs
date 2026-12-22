@@ -1,6 +1,6 @@
 # CrissCrossFS Implementation Roadmap
 
-> **Version**: 6.3
+> **Version**: 6.4
 > **Last Updated**: 2026-12-22
 > **Overall Status**: 🚧 Experimental read/write image support
 
@@ -57,7 +57,7 @@ fs-abstraction → xfs-rs → xfs-vfs → fs-winfsp-glue
 - [x] Surplus INOBT/FINOBT blocks returned to free space when the tree shrinks
 - [x] Fully free inode chunks removed from INOBT/FINOBT, with AGI/superblock counters decremented and the chunk blocks returned to free space
 - [x] Sparse inode B+tree records
-- [x] Single-leaf REFCOUNBT validation and shared/CoW overwrite/free rejection
+- [x] Multi-level REFCOUNBT validation and rebuild, with shared/CoW overwrite/free rejection
 - [x] Local/extent/B+tree file writes and BMBT rebuild
 - [x] Hole allocation, unwritten conversion, truncate/free, and timestamps
 - [x] Local → extents conversion, including inline-size extension
@@ -128,7 +128,7 @@ The writer fails closed for these cases:
 
 1. Add integration coverage for new inode-chunk allocation on a writable image (geometry, records, initialization, and AGI/superblock accounting are unit-tested).
 2. Implement RMAP updates or retain explicit rejection.
-3. Generalize REFCOUNBT beyond a single leaf (directory node trees are now multi-level).
+3. Add refcount-record mutation and CoW staging only with a complete reflink transaction model.
 4. Implement log wrap/checkpointing and multi-record transactions.
 5. Add attribute-fork mutation only with complete local/remote attribute codecs.
 

@@ -82,7 +82,7 @@ The writer fails closed rather than silently producing incomplete metadata:
 
 - New inode chunks may grow the INOBT/FINOBT by allocating additional tree blocks from the same allocation group; surplus tree blocks are returned to free space when the tree shrinks. The chunk's inode images are written and flushed before the transaction that links them commits, so a crash before that commit leaves inode bytes only in still-free space.
 - Realtime or quota-enabled filesystems and RMAP-backed allocation groups are rejected.
-- REFCOUNBT is validated as a single leaf; shared and CoW staging extents are rejected, and refcount records are not mutated.
+- REFCOUNBT is parsed and rebuilt at any depth; shared and CoW staging extents are rejected, and refcount records are not mutated.
 - One transaction (for example one inode's metadata) must fit in one 32 KiB log record; multi-record continuation is not implemented. A grouped flush of many dirty inodes is split into several records, and records wrap to the beginning of the log with a new cycle number when they do not fit.
 - WinFsp read/write/readdir callbacks return asynchronously, but the VFS interface itself remains synchronous and executes on a bounded worker pool. Disk completion uses IOCP; IoRing and fully async VFS traits are not implemented.
 - Pending async read/write callbacks use owned buffers for request-lifetime safety, so they add one copy compared with the synchronous fast path.

@@ -393,13 +393,12 @@ impl BlockAllocator {
                 .fold(0u32, |sum, rec| sum.saturating_add(rec.block_count));
             state.agf.longest_extent = free.iter().map(|rec| rec.block_count).max().unwrap_or(0);
             state.free = free;
-            let refcount_raw = state
+            let refcount_blocks = state
                 .refcount
                 .as_ref()
                 .map(|tree| {
                     tree.build(
                         ag_num,
-                        state.agf.refcount_root,
                         sb.ag_blocks,
                         block_size,
                         sb.sector_size as usize,
@@ -435,21 +434,23 @@ impl BlockAllocator {
                 MetadataKind::Agf,
                 filesystem_size,
             )?;
-            if let Some(raw) = refcount_raw {
-                let absolute = (ag_num as u64)
-                    .checked_mul(sb.ag_blocks as u64)
-                    .and_then(|value| value.checked_add(u64::from(state.agf.refcount_root)))
-                    .ok_or(FsError::ArithmeticOverflow)?;
-                let offset = absolute
-                    .checked_mul(sb.block_size as u64)
-                    .ok_or(FsError::ArithmeticOverflow)?;
-                batch.stage(
-                    device.as_ref(),
-                    offset,
-                    raw,
-                    MetadataKind::Btree,
-                    filesystem_size,
-                )?;
+            if let Some(blocks) = refcount_blocks {
+                for (block, raw) in blocks {
+                    let absolute = (ag_num as u64)
+                        .checked_mul(sb.ag_blocks as u64)
+                        .and_then(|value| value.checked_add(u64::from(block)))
+                        .ok_or(FsError::ArithmeticOverflow)?;
+                    let offset = absolute
+                        .checked_mul(sb.block_size as u64)
+                        .ok_or(FsError::ArithmeticOverflow)?;
+                    batch.stage(
+                        device.as_ref(),
+                        offset,
+                        raw,
+                        MetadataKind::Btree,
+                        filesystem_size,
+                    )?;
+                }
             }
             for plan in [bno_plan, cnt_plan] {
                 for (block, buffer) in plan.blocks.into_iter().zip(plan.buffers) {
@@ -566,23 +567,26 @@ impl BlockAllocator {
                 self.sb.is_v5().then_some(self.sb.metadata_uuid()),
             )?;
             let refcount = if agf.refcount_root != 0 || agf.refcount_blocks != 0 {
-                if agf.refcount_root == 0 || agf.refcount_level != 1 || agf.refcount_blocks != 1 {
-                    return Err(FsError::NotSupported);
+                if agf.refcount_root == 0 || agf.refcount_level == 0 {
+                    return Err(FsError::Corrupted);
                 }
-                let absolute = (ag_num as u64)
-                    .checked_mul(self.sb.ag_blocks as u64)
-                    .and_then(|value| value.checked_add(u64::from(agf.refcount_root)))
-                    .ok_or(FsError::ArithmeticOverflow)?;
-                let raw = self.read_block(absolute)?;
-                Some(xfs_rs::refcount::RefcountTree::parse(
-                    &raw,
+                let tree = xfs_rs::refcount::RefcountTree::parse(
+                    &reader,
                     ag_num,
                     agf.refcount_root,
+                    u16::try_from(agf.refcount_level - 1).map_err(|_| FsError::Corrupted)?,
                     self.sb.ag_blocks,
                     self.sb.block_size as usize,
                     self.sb.sector_size as usize,
                     self.sb.metadata_uuid(),
-                )?)
+                )?;
+                // The AGF block count must describe the whole tree.
+                if tree.block_count() != agf.refcount_blocks as usize {
+                    return Err(FsError::Corrupted);
+                }
+                Some(tree)
+            } else if agf.refcount_blocks != 0 || agf.refcount_level != 0 {
+                return Err(FsError::Corrupted);
             } else {
                 None
             };

@@ -54,6 +54,9 @@ split batch stages its own superblock counters and is independently durable.
 - `BlockAllocator` keeps a per-AG model of free extents. BNO and CNT are
   cross-checked on load, mutated together, and rebuilt with the canonical
   short-B+tree planner. `free_block_delta` feeds `sb_fdblocks`.
+- REFCOUNBT is parsed at any depth, cross-checked against the AGF block count,
+  and rebuilt unchanged. Its records are never mutated: any extent it tracks is
+  shared or CoW-staged, and allocating or freeing it is refused.
 - `InodeAllocator` keeps per-AG AGI state plus INOBT (and FINOBT) records.
   `agi_count` and `sb_icount` count the inodes that *exist* in chunks;
   `agi_freecount` and `sb_ifree` count the free ones. Allocating or freeing an
