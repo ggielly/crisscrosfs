@@ -675,7 +675,14 @@ impl InodeAllocator {
     }
 
     /// Stage rebuilt INOBT/FINOBT blocks and AGI sectors.
-    pub fn stage(&mut self, batch: &mut WriteBatch) -> FsResult<()> {
+    ///
+    /// Tree blocks that the new shape no longer uses are returned to
+    /// `allocator`, so a shrinking inode B+tree does not leak them.
+    pub fn stage(
+        &mut self,
+        batch: &mut WriteBatch,
+        allocator: &mut BlockAllocator,
+    ) -> FsResult<()> {
         let sb = self.sb.clone();
         let device = self.device.clone();
         let filesystem_size = self.filesystem_size;
@@ -710,6 +717,27 @@ impl InodeAllocator {
             } else {
                 None
             };
+
+            Self::release_surplus(
+                allocator,
+                ag,
+                &state.ibt.blocks,
+                &state.ibt_extra,
+                &ibt_plan.blocks,
+            )?;
+            if let Some(plan) = &fibt_plan {
+                Self::release_surplus(
+                    allocator,
+                    ag,
+                    state
+                        .fibt
+                        .as_ref()
+                        .map(|snapshot| snapshot.blocks.as_slice())
+                        .unwrap_or(&[]),
+                    &state.fibt_extra,
+                    &plan.blocks,
+                )?;
+            }
 
             // Keep the persistent snapshot in sync with the blocks just
             // planned: otherwise a later transaction replans from the old
@@ -766,6 +794,28 @@ impl InodeAllocator {
                     )?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Return tree blocks that were allocated before but are absent from the
+    /// new plan to the free-space allocator.
+    fn release_surplus(
+        allocator: &mut BlockAllocator,
+        ag: u32,
+        existing: &[u32],
+        extra: &[u32],
+        planned: &[u32],
+    ) -> FsResult<()> {
+        for &block in existing.iter().chain(extra) {
+            if planned.contains(&block) {
+                continue;
+            }
+            allocator.free_blocks(FreeExtent {
+                ag_num: ag,
+                ag_block: block,
+                block_count: 1,
+            })?;
         }
         Ok(())
     }
@@ -1223,7 +1273,7 @@ mod tests {
         );
 
         let mut batch = WriteBatch::new();
-        allocator.stage(&mut batch).unwrap();
+        allocator.stage(&mut batch, &mut blocks).unwrap();
         let state = &allocator.states[&0];
         // The snapshot now describes the grown tree, so the next transaction
         // plans from it instead of leaking the new block.
@@ -1238,6 +1288,68 @@ mod tests {
             .expect("new chunk provides free inodes");
         assert_eq!(ino, 3500u64 << 4);
         Ok(())
+    }
+
+    #[test]
+    fn inode_btree_releases_surplus_blocks_when_a_chunk_is_removed() {
+        let mut sb = test_superblock();
+        sb.ag_blocks = 4096;
+        sb.total_blocks = 4096;
+        sb.ag_block_log = 12;
+        let device = MemoryDevice::new(1 << 20);
+        let mut allocator = InodeAllocator::new(device, sb.clone()).unwrap();
+        allocator.states.insert(
+            0,
+            AgState {
+                agi: test_agi(),
+                // One record now fits in the root leaf, but the AGI still
+                // describes a two-level tree with two leaf blocks.
+                ibt: ShortBtreeSnapshot {
+                    records: Vec::new(),
+                    blocks: vec![8, 100, 101],
+                    root_level: 1,
+                },
+                ibt_records: vec![InodeRecord::Full(InodeBtreeRec {
+                    start_ino: 64,
+                    free_count: 1,
+                    free_bitmap: 1,
+                })],
+                fibt: None,
+                fibt_records: Vec::new(),
+                ibt_extra: Vec::new(),
+                fibt_extra: Vec::new(),
+                dirty: true,
+            },
+        );
+        {
+            let state = allocator.states.get_mut(&0).unwrap();
+            state.agi.inode_root = 8;
+            state.agi.inode_level = 2;
+            state.agi.inode_count = 64;
+            state.agi.free_inode_count = 1;
+        }
+
+        let mut blocks = BlockAllocator::new(Arc::new(NoIoDevice), sb).unwrap();
+        blocks.insert_test_ag(
+            0,
+            vec![xfs_rs::freespace::AllocRec {
+                start_block: 200,
+                block_count: 10,
+            }],
+        );
+        let mut batch = WriteBatch::new();
+        allocator.stage(&mut batch, &mut blocks).unwrap();
+
+        let state = &allocator.states[&0];
+        assert_eq!(state.ibt.blocks, vec![8]);
+        assert_eq!(state.ibt.root_level, 0);
+        assert_eq!(state.agi.inode_level, 1);
+        assert_eq!(
+            blocks.free_block_delta(),
+            2,
+            "both surplus leaf blocks must be returned to free space"
+        );
+        assert!(!state.dirty);
     }
 
     #[test]

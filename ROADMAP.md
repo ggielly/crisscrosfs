@@ -54,6 +54,7 @@ fs-abstraction → xfs-rs → xfs-vfs → fs-winfsp-glue
 - [x] Existing-chunk INOBT/FINOBT allocation/free and AGI updates
 - [x] New 64-inode chunk creation: aligned block allocation, inode-image initialization, INOBT/FINOBT insertion, and AGI/superblock counting
 - [x] INOBT/FINOBT growth through `plan_short_btree` extra blocks, with AGI tree levels/block counts updated
+- [x] Surplus INOBT/FINOBT blocks returned to free space when the tree shrinks
 - [x] Sparse inode B+tree records
 - [x] Single-leaf REFCOUNBT validation and shared/CoW overwrite/free rejection
 - [x] Local/extent/B+tree file writes and BMBT rebuild
@@ -78,7 +79,7 @@ fs-abstraction → xfs-rs → xfs-vfs → fs-winfsp-glue
 
 The writer fails closed for these cases:
 
-- Surplus INOBT/FINOBT blocks are not freed when the tree shrinks; new chunks are unavailable on allocation groups whose free space cannot satisfy the chunk alignment.
+- New chunks are unavailable on allocation groups whose free space cannot satisfy the chunk alignment.
 - Realtime or quota-enabled filesystems and RMAP-backed allocation groups.
 - REFCOUNBT mutation, including shared-refcount and CoW staging extents.
 - Directory node trees requiring more than one DA-node level or more than one free-index block.

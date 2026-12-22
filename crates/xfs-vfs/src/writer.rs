@@ -1792,8 +1792,10 @@ impl WriteContext<'_> {
     }
 
     fn stage_transaction_metadata(&mut self, batch: &mut WriteBatch) -> FsResult<()> {
+        // The inode allocator may release surplus B+tree blocks, so it must
+        // run before the block allocator rebuilds its free-space trees.
+        self.inode_allocator.stage(batch, &mut self.allocator)?;
         self.allocator.stage(batch)?;
-        self.inode_allocator.stage(batch)?;
         self.stage_superblock(batch)?;
         self.dirty_blocks.extend(
             batch
@@ -2406,8 +2408,9 @@ impl WriteContext<'_> {
             self.filesystem_size,
         )?;
         self.stage_inode(&mut batch, ino, location, &inode)?;
+        self.inode_allocator
+            .stage(&mut batch, &mut self.allocator)?;
         self.allocator.stage(&mut batch)?;
-        self.inode_allocator.stage(&mut batch)?;
         self.stage_superblock(&mut batch)?;
         self.dirty_blocks.extend(
             batch

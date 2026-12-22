@@ -80,7 +80,7 @@ Use `--case-insensitive` to accept case-insensitive lookup (ambiguous names are 
 
 The writer fails closed rather than silently producing incomplete metadata:
 
-- New inode chunks may grow the INOBT/FINOBT by allocating additional tree blocks from the same allocation group. Tree blocks that become surplus when a tree shrinks are not freed. The chunk's inode images are written and flushed before the transaction that links them commits, so a crash before that commit leaves inode bytes only in still-free space.
+- New inode chunks may grow the INOBT/FINOBT by allocating additional tree blocks from the same allocation group; surplus tree blocks are returned to free space when the tree shrinks. The chunk's inode images are written and flushed before the transaction that links them commits, so a crash before that commit leaves inode bytes only in still-free space.
 - Realtime or quota-enabled filesystems and RMAP-backed allocation groups are rejected.
 - REFCOUNBT is validated as a single leaf; shared and CoW staging extents are rejected, and refcount records are not mutated.
 - Directory rebuilding supports one LEAF1 or one DA-node level with one free-index block. Larger node trees fail with `NotSupported`.

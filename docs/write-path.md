@@ -68,8 +68,9 @@ split batch stages its own superblock counters and is independently durable.
   the 32 KiB log record.
 - Chunk creation grows the INOBT/FINOBT with extra blocks from the same AG
   when the new record no longer fits in a leaf; the AGI tree level and block
-  counts are updated in the same transaction. Surplus tree blocks left by a
-  shrinking tree are not freed yet.
+  counts are updated in the same transaction. When a tree shrinks, surplus
+  blocks are returned to the allocator before its free-space trees are
+  rebuilt.
 
 ## Log and recovery
 
