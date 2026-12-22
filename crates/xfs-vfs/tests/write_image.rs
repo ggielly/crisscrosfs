@@ -74,20 +74,89 @@ fn fixture_path() -> Option<PathBuf> {
 
 /// Open a disposable fixture for writing. Modern mkfs.xfs enables features
 /// such as RMAPBT that are safe for reads but deliberately unsupported by the
-/// experimental writer; those fixtures exercise the rejection path instead.
+/// experimental writer. RMAPBT is stripped from the disposable copy so the
+/// writable tests can run; the reverse-map blocks are simply leaked, which is
+/// harmless for a test image that is never repaired.
 fn open_writable_fixture(path: &Path) -> Option<XfsVfs> {
     let device = Arc::new(FileDevice::open(path).unwrap());
     match XfsVfs::with_options(device, false) {
         Ok(fs) => Some(fs),
         Err(FsError::NotSupported) => {
-            eprintln!(
-                "fixture uses XFS features the experimental writer refuses (for example \
-                 reflink/refcount); skipping writable test"
-            );
-            None
+            match strip_rmapbt(path) {
+                Ok(true) => {}
+                Ok(false) => {
+                    eprintln!(
+                        "fixture uses XFS features the experimental writer refuses; skipping \
+                         writable test"
+                    );
+                    return None;
+                }
+                Err(error) => panic!("patch disposable fixture: {error}"),
+            }
+            let device = Arc::new(FileDevice::open(path).unwrap());
+            Some(
+                XfsVfs::with_options(device, false)
+                    .unwrap_or_else(|error| panic!("writable XFS mount: {error:?}")),
+            )
         }
         Err(error) => panic!("writable XFS mount: {error:?}"),
     }
+}
+
+/// Clear the RMAPBT feature bit and every AGF reverse-map root.
+///
+/// The reverse-map B+tree blocks stay allocated (leaked) and are not in the
+/// free-space trees, so the allocator never hands them out. Returns whether
+/// the image used RMAPBT.
+fn strip_rmapbt(path: &Path) -> std::io::Result<bool> {
+    use xfs_rs::{
+        constants::XFS_SB_FEAT_RO_COMPAT_RMAPBT,
+        crc::recalculate_crc_le,
+        AgFreeHeader,
+        Superblock,
+    };
+
+    let crc_error = || std::io::Error::other("CRC recalculation failed");
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)?;
+    let mut sb_raw = vec![0u8; 512];
+    file.seek(SeekFrom::Start(0))?;
+    file.read_exact(&mut sb_raw)?;
+    let ro_compat = u32::from_be_bytes(sb_raw[0xD4..0xD8].try_into().unwrap());
+    if ro_compat & XFS_SB_FEAT_RO_COMPAT_RMAPBT == 0 {
+        return Ok(false);
+    }
+    let sb = Superblock::parse(&sb_raw)
+        .map_err(|error| std::io::Error::other(format!("parse superblock: {error:?}")))?;
+    sb_raw[0xD4..0xD8].copy_from_slice(&(ro_compat & !XFS_SB_FEAT_RO_COMPAT_RMAPBT).to_be_bytes());
+    recalculate_crc_le(&mut sb_raw, 0xE0).ok_or_else(crc_error)?;
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(&sb_raw)?;
+
+    let agf_offset = |ag: u32| {
+        ag as u64 * sb.ag_blocks as u64 * sb.block_size as u64 + u64::from(sb.sector_size)
+    };
+    for ag in 0..sb.ag_count {
+        let mut agf = vec![0u8; sb.sector_size as usize];
+        file.seek(SeekFrom::Start(agf_offset(ag)))?;
+        file.read_exact(&mut agf)?;
+        let root = u32::from_be_bytes(agf[0x18..0x1C].try_into().unwrap());
+        let level = u32::from_be_bytes(agf[0x24..0x28].try_into().unwrap());
+        let blocks = u32::from_be_bytes(agf[0x50..0x54].try_into().unwrap());
+        if root == 0 && level == 0 && blocks == 0 {
+            continue;
+        }
+        agf[0x18..0x1C].fill(0);
+        agf[0x24..0x28].fill(0);
+        agf[0x50..0x54].fill(0);
+        recalculate_crc_le(&mut agf, AgFreeHeader::CRC_OFFSET_V5).ok_or_else(crc_error)?;
+        file.seek(SeekFrom::Start(agf_offset(ag)))?;
+        file.write_all(&agf)?;
+    }
+    file.sync_all()?;
+    Ok(true)
 }
 
 #[test]
@@ -364,15 +433,20 @@ fn delalloc_read_flush_truncate_and_atomic_append() {
 
     let appended = read_all(&fs, created.ino, 7 + 8 * 1024);
     assert_eq!(&appended[..7], b"abc\0\0xy");
-    for index in 1..=8u8 {
-        assert_eq!(
-            appended[7 + (index as usize - 1) * 1024..7 + index as usize * 1024]
-                .iter()
-                .filter(|&&byte| byte == index)
-                .count(),
-            1024
+    // Concurrent appends are serialized but scheduled in an arbitrary order,
+    // so each 1024-byte range must be uniform and every writer must appear
+    // exactly once, without assuming which range belongs to which thread.
+    let mut seen = std::collections::BTreeSet::new();
+    for range in appended[7..].chunks_exact(1024) {
+        let value = range[0];
+        assert!((1..=8).contains(&value), "unexpected fill byte {value}");
+        assert!(
+            range.iter().all(|&byte| byte == value),
+            "an append range was torn"
         );
+        assert!(seen.insert(value), "writer {value} appeared twice");
     }
+    assert_eq!(seen.len(), 8);
 
     fs.flush_file(created.ino).unwrap();
     assert_eq!(read_all(&fs, created.ino, appended.len() as u64), appended);
@@ -431,6 +505,46 @@ fn large_write_is_flushed_past_the_per_file_delalloc_cap() {
         tail.len()
     );
     assert_eq!(tail, &data[SIZE - tail.len()..]);
+}
+
+#[test]
+fn creating_files_past_the_free_inodes_allocates_a_new_chunk() {
+    let Some(fixture) = fixture_path() else {
+        return;
+    };
+    let temp = tempfile::NamedTempFile::new().unwrap();
+    std::fs::copy(fixture, temp.path()).unwrap();
+    let Some(fs) = open_writable_fixture(temp.path()) else {
+        return;
+    };
+    let root = fs.root_inode();
+    let before = fs.get_volume_info().unwrap();
+    // The fixture has a small number of free inodes in its existing chunks.
+    // Keep the loop bounded so this stays a regression test, not a stress
+    // test.
+    if before.free_inodes == 0 || before.free_inodes > 128 {
+        eprintln!(
+            "fixture has {} free inodes; skipping chunk growth test",
+            before.free_inodes
+        );
+        return;
+    }
+    let count = before.free_inodes + 2;
+    for index in 0..count {
+        fs.create_file(root, &format!("chunk-{index:04}"), 0o644)
+            .unwrap_or_else(|error| panic!("create chunk-{index:04}: {error:?}"));
+    }
+    let after = fs.get_volume_info().unwrap();
+    assert_eq!(
+        after.free_inodes,
+        before.free_inodes + 64 - count,
+        "exhausting the existing chunks must add exactly one 64-inode chunk"
+    );
+    for index in 0..count {
+        fs.lookup(root, &format!("chunk-{index:04}"))
+            .unwrap_or_else(|error| panic!("lookup chunk-{index:04}: {error:?}"));
+    }
+    fs.shutdown().unwrap();
 }
 
 #[test]

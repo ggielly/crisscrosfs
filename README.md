@@ -198,7 +198,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
 ```
 
-The suite includes real XFS v5 fixtures under `test-images/`, VFS read/readdir regressions, and `crates/xfs-vfs/tests/write_image.rs`, which mutates only a disposable temporary copy. The bundled fixtures are formatted with RMAPBT enabled, which the experimental writer refuses, so writable integration tests report a skip unless `test-images/xfs-16M.img` is replaced by an image without rmapbt (and, where present, reflink). Sparse-inode filesystems are supported. The write test covers allocation, sparse writes, truncate, BMBT conversion, directory growth, namespace operations, the delalloc backpressure flush, clean shutdown, and read-only reopen. A real WinFsp mount in a Windows VM and Linux `xfs_repair` validation are still required before release.
+The suite includes real XFS v5 fixtures under `test-images/`, VFS read/readdir regressions, and `crates/xfs-vfs/tests/write_image.rs`, which mutates only a disposable temporary copy. The bundled fixtures are formatted with RMAPBT enabled, which the experimental writer refuses: the write tests clear that feature bit (leaking the reverse-map blocks) in their disposable copy, while a separate test keeps asserting that an unmodified mount is rejected. Sparse-inode filesystems are supported. The write suite covers allocation, sparse writes, truncate, BMBT conversion, directory growth, namespace operations, the delalloc backpressure flush, inode-chunk growth after the existing free inodes are exhausted, clean shutdown, and read-only reopen. A real WinFsp mount in a Windows VM and Linux `xfs_repair` validation are still required before release.
 
 ## Fuzzing
 

@@ -86,9 +86,11 @@ comparison.
 - Proptests and fuzz targets feed malformed bytes to the superblock, inode,
   log-record and directory decoders; they must never panic.
 - `crates/xfs-vfs/tests/write_image.rs` runs against a disposable copy of a
-  real image. The bundled fixtures have RMAPBT, which the writer refuses, so
-  most writable tests skip here; an image without rmapbt/reflink is needed to
-  run them.
+  real image. Because the bundled fixtures have RMAPBT, which the writer
+  refuses, the helper clears that feature bit and the reverse-map AGF roots in
+  the copy (the reverse-map blocks are leaked). This makes the image usable by
+  the writer for testing, not `xfs_repair`-clean. One test still checks that
+  the unmodified image is rejected.
 - Still required before release: `xfs_repair -n` after the write suite, a Linux
   mount/verify/unmount round trip, a real WinFsp writable mount, and crash
   injection between log force and metadata apply.
