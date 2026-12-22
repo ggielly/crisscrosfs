@@ -296,6 +296,10 @@ pub(crate) struct WriteContext<'a> {
     pub dirty_blocks: BTreeSet<u64>,
     /// Handles pinned at transaction start; their inodes cannot be reclaimed.
     pub pinned_inodes: BTreeSet<u64>,
+    /// Whether a superblock image was staged in this context. When no counter
+    /// changed, the cached volume counters must not be overwritten with the
+    /// (possibly stale) superblock this context was created from.
+    pub superblock_staged: bool,
 }
 
 impl VfsBlockReader for WriteContext<'_> {
@@ -2387,6 +2391,7 @@ impl WriteContext<'_> {
             self.filesystem_size,
         )?;
         self.superblock = sb;
+        self.superblock_staged = true;
         Ok(())
     }
 

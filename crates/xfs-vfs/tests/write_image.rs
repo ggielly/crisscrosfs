@@ -652,6 +652,56 @@ fn creating_files_past_the_free_inodes_allocates_a_new_chunk() {
 }
 
 #[test]
+fn unpinning_the_last_handle_reclaims_an_unlinked_inode() {
+    let Some(fixture) = fixture_path() else {
+        return;
+    };
+    let temp = tempfile::NamedTempFile::new().unwrap();
+    std::fs::copy(fixture, temp.path()).unwrap();
+    let Some(fs) = open_writable_fixture(temp.path()) else {
+        return;
+    };
+    let root = fs.root_inode();
+    let free_before = fs.get_volume_info().unwrap().free_inodes;
+    let file = fs.create_file(root, "pinned.txt", 0o644).unwrap();
+    assert_eq!(fs.get_volume_info().unwrap().free_inodes, free_before - 1);
+    fs.write(file.ino, 0, b"pinned data").unwrap();
+    fs.flush_file(file.ino).unwrap();
+    fs.pin_inode(file.ino).unwrap();
+    fs.unlink(root, "pinned.txt", file.ino).unwrap();
+    assert!(matches!(
+        fs.lookup(root, "pinned.txt"),
+        Err(FsError::NotFound)
+    ));
+    // POSIX unlink semantics: the data stays available through the open
+    // handle while the inode is pinned.
+    assert_eq!(read_all(&fs, file.ino, 11), b"pinned data");
+
+    assert_eq!(
+        fs.get_volume_info().unwrap().free_inodes,
+        free_before - 1,
+        "a pinned unlinked inode is not freed yet"
+    );
+    fs.unpin_inode(file.ino);
+    assert_eq!(
+        fs.get_volume_info().unwrap().free_inodes,
+        free_before,
+        "the final unpin must reclaim the unlinked inode"
+    );
+    assert_eq!(fs.stat(file.ino).unwrap().nlink, 0);
+    fs.shutdown().unwrap();
+    drop(fs);
+
+    // The reclaimed inode must not leave a dangling AGI unlinked entry.
+    let reopened =
+        XfsVfs::with_options(Arc::new(FileDevice::open(temp.path()).unwrap()), false).unwrap();
+    reopened
+        .create_file(root, "after-reclaim.txt", 0o644)
+        .unwrap();
+    reopened.shutdown().unwrap();
+}
+
+#[test]
 fn many_entries_force_node_directory_and_stay_readable() {
     let Some(fixture) = fixture_path() else {
         return;

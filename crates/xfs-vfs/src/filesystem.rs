@@ -524,12 +524,13 @@ impl XfsVfs {
             dirty_directories: Default::default(),
             dirty_blocks: Default::default(),
             pinned_inodes,
+            superblock_staged: false,
         };
         let result = operation(&mut writer);
         let dirty_inodes = std::mem::take(&mut writer.dirty_inodes);
         let dirty_directories = std::mem::take(&mut writer.dirty_directories);
         let dirty_blocks = std::mem::take(&mut writer.dirty_blocks);
-        if result.is_ok() {
+        if result.is_ok() && writer.superblock_staged {
             self.free_blocks
                 .store(writer.superblock.free_blocks, Ordering::Release);
             self.free_inodes
