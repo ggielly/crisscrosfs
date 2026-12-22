@@ -66,6 +66,15 @@ impl RmapRec {
     }
 }
 
+/// Result of planning an RMAPBT rebuild.
+#[derive(Debug, Clone)]
+pub struct RmapBuildPlan {
+    /// Selected blocks per level (0 = leaves, last = root).
+    pub levels: Vec<Vec<u32>>,
+    /// Encoded blocks, root first then lower levels.
+    pub blocks: Vec<(u32, Vec<u8>)>,
+}
+
 /// A parsed RMAPBT: every record plus the block numbers of each level.
 #[derive(Debug, Clone)]
 pub struct RmapTree {
@@ -134,6 +143,24 @@ impl RmapTree {
         sector_size: usize,
         uuid: [u8; 16],
     ) -> FsResult<Vec<(u32, Vec<u8>)>> {
+        Ok(self
+            .build_plan(&[], ag_number, ag_blocks, block_size, sector_size, uuid)?
+            .blocks)
+    }
+
+    /// Plan a rebuild, allowing `extra` blocks to extend any level.
+    ///
+    /// The root block is always reused. Extra blocks are used after the blocks
+    /// already recorded at a level, so a caller can grow a tree in place.
+    pub fn build_plan(
+        &self,
+        extra: &[u32],
+        ag_number: u32,
+        ag_blocks: u32,
+        block_size: usize,
+        sector_size: usize,
+        uuid: [u8; 16],
+    ) -> FsResult<RmapBuildPlan> {
         if block_size < HEADER_SIZE || sector_size < 512 || sector_size > block_size {
             return Err(FsError::InvalidArgument);
         }
@@ -166,19 +193,35 @@ impl RmapTree {
             }
             current = current.div_ceil(node_capacity);
         }
-        if self.levels.len() != level_counts.len() {
-            return Err(FsError::NoSpace);
-        }
+        let root = *self
+            .levels
+            .last()
+            .and_then(|level| level.first())
+            .ok_or(FsError::Corrupted)?;
+        let mut selected: Vec<Vec<u32>> = Vec::with_capacity(level_counts.len());
         for (level, count) in level_counts.iter().enumerate() {
-            if self.levels[level].len() < *count {
+            if level + 1 == level_counts.len() {
+                if *count != 1 {
+                    return Err(FsError::Corrupted);
+                }
+                selected.push(vec![root]);
+                continue;
+            }
+            let mut candidates: Vec<u32> = Vec::new();
+            if let Some(existing) = self.levels.get(level) {
+                candidates.extend(existing.iter().copied().filter(|block| *block != root));
+            }
+            candidates.extend(extra.iter().copied().filter(|block| *block != root));
+            if candidates.len() < *count {
                 return Err(FsError::NoSpace);
             }
+            selected.push(candidates[..*count].to_vec());
         }
 
-        let mut summaries: Vec<((u32, u64, u64), u32)> = Vec::new();
         let mut output: Vec<(u32, Vec<u8>)> = Vec::new();
+        let mut summaries: Vec<((u32, u64, u64), u32)> = Vec::new();
         for (index, chunk) in self.records.chunks(leaf_capacity).enumerate() {
-            let block = self.levels[0][index];
+            let block = selected[0][index];
             let first = chunk.first().ok_or(FsError::Corrupted)?.key();
             let raw = encode_block(
                 ag_number,
@@ -186,14 +229,11 @@ impl RmapTree {
                 block,
                 0,
                 chunk.len(),
-                self.levels[0]
+                selected[0]
                     .get(index.wrapping_sub(1))
                     .copied()
                     .unwrap_or(NULLAGBLOCK),
-                self.levels[0]
-                    .get(index + 1)
-                    .copied()
-                    .unwrap_or(NULLAGBLOCK),
+                selected[0].get(index + 1).copied().unwrap_or(NULLAGBLOCK),
                 block_size,
                 uuid,
                 |raw| {
@@ -208,7 +248,7 @@ impl RmapTree {
             output.push((block, raw));
         }
         if self.records.is_empty() {
-            let block = self.levels[0][0];
+            let block = selected[0][0];
             let raw = encode_block(
                 ag_number,
                 ag_blocks,
@@ -228,7 +268,7 @@ impl RmapTree {
         while summaries.len() > 1 {
             let mut parents = Vec::new();
             for (index, chunk) in summaries.chunks(node_capacity).enumerate() {
-                let block = self.levels[level][index];
+                let block = selected[level][index];
                 let first = chunk.first().ok_or(FsError::Corrupted)?.0;
                 let raw = encode_block(
                     ag_number,
@@ -236,11 +276,11 @@ impl RmapTree {
                     block,
                     level as u16,
                     chunk.len(),
-                    self.levels[level]
+                    selected[level]
                         .get(index.wrapping_sub(1))
                         .copied()
                         .unwrap_or(NULLAGBLOCK),
-                    self.levels[level]
+                    selected[level]
                         .get(index + 1)
                         .copied()
                         .unwrap_or(NULLAGBLOCK),
@@ -268,11 +308,138 @@ impl RmapTree {
             summaries = parents;
             level += 1;
         }
-        if level != self.levels.len() {
+        if level != selected.len() {
             return Err(FsError::Corrupted);
         }
         output.reverse();
-        Ok(output)
+        Ok(RmapBuildPlan {
+            levels: selected,
+            blocks: output,
+        })
+    }
+
+    /// Record ownership of `[start, start + count)` and merge neighbours.
+    pub fn add(&mut self, start: u32, count: u32, owner: u64, offset: u64) -> FsResult<()> {
+        if count == 0 {
+            return Err(FsError::InvalidArgument);
+        }
+        let end = start
+            .checked_add(count)
+            .ok_or(FsError::ArithmeticOverflow)?;
+        if self.records.iter().any(|record| {
+            record
+                .end()
+                .is_some_and(|record_end| start < record_end && record.start_block < end)
+        }) {
+            return Err(FsError::Corrupted);
+        }
+        let key = (start, owner, offset);
+        let position = self.records.partition_point(|record| record.key() < key);
+        self.records.insert(
+            position,
+            RmapRec {
+                start_block: start,
+                block_count: count,
+                owner,
+                offset,
+            },
+        );
+        self.merge()
+    }
+
+    /// Remove ownership of `[start, start + count)`, splitting a larger record.
+    pub fn remove(&mut self, start: u32, count: u32, owner: u64, offset: u64) -> FsResult<()> {
+        if count == 0 {
+            return Err(FsError::InvalidArgument);
+        }
+        let end = start
+            .checked_add(count)
+            .ok_or(FsError::ArithmeticOverflow)?;
+        let index = self
+            .records
+            .iter()
+            .position(|record| {
+                record.owner == owner
+                    && record.offset == offset
+                    && record.start_block <= start
+                    && record.end().is_some_and(|record_end| record_end >= end)
+            })
+            .ok_or(FsError::Corrupted)?;
+        let record = self.records.remove(index);
+        let record_end = record.end().ok_or(FsError::ArithmeticOverflow)?;
+        if record_end > end {
+            self.records.insert(
+                index,
+                RmapRec {
+                    start_block: end,
+                    block_count: record_end - end,
+                    ..record
+                },
+            );
+        }
+        if record.start_block < start {
+            self.records.insert(
+                index,
+                RmapRec {
+                    block_count: start - record.start_block,
+                    ..record
+                },
+            );
+        }
+        Ok(())
+    }
+
+    fn merge(&mut self) -> FsResult<()> {
+        let mut merged: Vec<RmapRec> = Vec::with_capacity(self.records.len());
+        for record in self.records.drain(..) {
+            if let Some(last) = merged.last_mut() {
+                if last.owner == record.owner
+                    && last.offset == record.offset
+                    && last.end() == Some(record.start_block)
+                {
+                    last.block_count = last
+                        .block_count
+                        .checked_add(record.block_count)
+                        .ok_or(FsError::ArithmeticOverflow)?;
+                    continue;
+                }
+            }
+            merged.push(record);
+        }
+        self.records = merged;
+        Ok(())
+    }
+
+    /// Total blocks needed for `records` at `block_size`.
+    pub fn required_block_count(records: usize, block_size: usize) -> FsResult<usize> {
+        let leaf_capacity = leaf_capacity(block_size)?;
+        let node_capacity = node_capacity(block_size)?;
+        if leaf_capacity == 0 || node_capacity == 0 {
+            return Err(FsError::InvalidArgument);
+        }
+        let mut current = if records == 0 {
+            1
+        } else {
+            records.div_ceil(leaf_capacity)
+        };
+        let mut total = current;
+        while current > 1 {
+            current = current.div_ceil(node_capacity);
+            total = total
+                .checked_add(current)
+                .ok_or(FsError::ArithmeticOverflow)?;
+        }
+        Ok(total)
+    }
+
+    /// Blocks recorded at `level` (0 = leaves).
+    pub fn level_blocks(&self, level: usize) -> &[u32] {
+        self.levels.get(level).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// Number of levels in the parsed tree.
+    pub fn level_count(&self) -> usize {
+        self.levels.len()
     }
 }
 
@@ -585,5 +752,49 @@ mod tests {
             tree.build(0, AG_BLOCKS, 4096, 512, UUID),
             Err(FsError::Corrupted)
         ));
+    }
+
+    #[test]
+    fn records_can_be_added_merged_and_removed() {
+        let mut tree = RmapTree {
+            records: Vec::new(),
+            levels: vec![vec![5]],
+        };
+        tree.add(10, 4, 7, 0).unwrap();
+        tree.add(14, 4, 7, 0).unwrap();
+        assert_eq!(tree.records.len(), 1);
+        assert_eq!(tree.records[0].block_count, 8);
+        assert!(tree.add(10, 2, 9, 0).is_err());
+
+        tree.remove(12, 4, 7, 0).unwrap();
+        assert_eq!(tree.records.len(), 2);
+        assert_eq!(
+            (tree.records[0].start_block, tree.records[0].block_count),
+            (10, 2)
+        );
+        assert_eq!(
+            (tree.records[1].start_block, tree.records[1].block_count),
+            (16, 2)
+        );
+        assert!(tree.remove(12, 4, 7, 0).is_err());
+    }
+
+    #[test]
+    fn build_plan_uses_extra_blocks_to_grow() {
+        let capacity = leaf_capacity(4096).unwrap();
+        let records = records(capacity + 1);
+        let tree = RmapTree {
+            records,
+            levels: vec![vec![5]],
+        };
+        assert_eq!(
+            RmapTree::required_block_count(capacity + 1, 4096).unwrap(),
+            3
+        );
+        let plan = tree
+            .build_plan(&[6, 7], 0, AG_BLOCKS, 4096, 512, UUID)
+            .unwrap();
+        assert_eq!(plan.levels, vec![vec![6, 7], vec![5]]);
+        assert_eq!(plan.blocks.len(), 3);
     }
 }
