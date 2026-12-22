@@ -101,8 +101,7 @@ appended to the operation they continue before decoding.
 (shortform) fork and in a single leaf block, including values stored in remote
 blocks. The mutation adjusts `di_forkoff`, `di_aformat`, `di_anextents`,
 `di_nblocks` and the inode CRC, allocates or frees the leaf and remote blocks,
-and is logged as a normal inode transaction. Attribute btree forks are still
-refused.
+and is logged as a normal inode transaction. Attribute bmbt forks are parsed, rebuilt and mutated too.
 
 Not implemented: `XFS_BLF_INODE_BUF` next-unlinked processing, the cancellation
 table, and per-item on-disk LSN comparison.

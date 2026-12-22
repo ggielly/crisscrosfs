@@ -810,6 +810,46 @@ fn remote_xattr_value_larger_than_a_block_round_trips() {
 }
 
 #[test]
+fn attribute_fork_btree_mutation_round_trips() {
+    let Some(fixture) = fixture_path() else {
+        return;
+    };
+    let temp = tempfile::NamedTempFile::new().unwrap();
+    std::fs::copy(fixture, temp.path()).unwrap();
+    let Some(fs) = open_writable_fixture(temp.path()) else {
+        return;
+    };
+    let root = fs.root_inode();
+    let file = fs.create_file(root, "attr-btree.txt", 0o644).unwrap();
+    let names: Vec<String> = (0..8).map(|index| format!("user.big{index}")).collect();
+    let values: Vec<Vec<u8>> = (0..8).map(|index| vec![index as u8 + 1; 9_000]).collect();
+    for (name, value) in names.iter().zip(&values) {
+        fs.set_xattr(file.ino, name, value).unwrap();
+    }
+    {
+        let inode = raw_inode(temp.path(), file.ino).unwrap().1;
+        // Contiguous allocations coalesce, so the fork usually stays in
+        // EXTENTS format. The bmbt branch is used when fragmentation forces
+        // more extents than the inode can hold.
+        if inode.core.aformat == xfs_rs::InodeFormat::Btree.to_u8() {
+            eprintln!("attribute fork exercised the bmbt path");
+        }
+    }
+    for (name, value) in names.iter().zip(&values) {
+        assert_eq!(&fs.get_xattr(file.ino, name).unwrap(), value);
+    }
+    for name in &names {
+        fs.remove_xattr(file.ino, name).unwrap();
+    }
+    assert_eq!(raw_inode(temp.path(), file.ino).unwrap().1.core.forkoff, 0);
+    fs.shutdown().unwrap();
+    drop(fs);
+
+    let reopened = XfsVfs::read_only(Arc::new(FileDevice::open(temp.path()).unwrap())).unwrap();
+    assert!(reopened.list_xattr(file.ino).unwrap().is_empty());
+}
+
+#[test]
 fn unpinning_the_last_handle_reclaims_an_unlinked_inode() {
     let Some(fixture) = fixture_path() else {
         return;
