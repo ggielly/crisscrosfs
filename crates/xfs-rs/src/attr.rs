@@ -27,7 +27,8 @@ const XFS_DA_NODE_MAGIC: u16 = 0xFEBE;
 const XFS_DA3_NODE_MAGIC: u16 = 0x3EBE;
 const XFS_ATTR3_RMT_MAGIC: u32 = 0x5841_524D; // "XARM"
 
-const XFS_ATTR_LOCAL: u8 = 0x01;
+/// Entry stores its value inline in the attribute block.
+pub const XFS_ATTR_LOCAL: u8 = 0x01;
 /// Namespace flags of a shortform attribute entry.
 pub const XFS_ATTR_ROOT: u8 = 0x02;
 pub const XFS_ATTR_SECURE: u8 = 0x04;

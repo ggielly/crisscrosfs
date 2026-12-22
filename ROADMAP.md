@@ -1,6 +1,6 @@
 # CrissCrossFS Implementation Roadmap
 
-> **Version**: 6.9
+> **Version**: 7.0
 > **Last Updated**: 2026-12-22
 > **Overall Status**: 🚧 Experimental read/write image support
 
@@ -71,7 +71,7 @@ fs-abstraction → xfs-rs → xfs-vfs → fs-winfsp-glue
 - [x] Block → single-leaf conversion
 - [x] Multi-level LEAFN/DA-node directory rebuilding with multiple free-index blocks
 - [x] Attribute-fork preservation during inode serialization
-- [x] Local attribute-fork mutation: `user.*` xattr set/replace/remove with forkoff, aformat and CRC updates
+- [x] Attribute-fork mutation for `user.*` xattrs in local and single-leaf forks: set/replace/remove with block allocation/free, forkoff, aformat, anextents, nblocks and CRC updates
 - [x] Attribute leaf-block codec for local and remote entries (parse + serialize)
 - [x] Disposable real-image write regression and clean read-only reopen on the bundled reflink fixture
 - [x] Writable mounts of reflink images: REFCOUNBT preserved at any depth and shared/CoW extents refused
@@ -88,7 +88,7 @@ The writer fails closed for these cases:
 - New chunks are unavailable on allocation groups whose free space cannot satisfy the chunk alignment.
 - Realtime or quota-enabled filesystems.
 - REFCOUNBT mutation, including shared-refcount and CoW staging extents.
-- Extended-attribute mutation outside the local fork (leaf/remote values), and namespaces other than `user.*`.
+- Remote attribute values, attribute btree forks, and namespaces other than `user.*`.
 - Physical-device writes and service auto-mount writes.
 
 ### Validation status

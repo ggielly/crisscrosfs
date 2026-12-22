@@ -908,15 +908,58 @@ impl XfsVfs {
         if inode.core.forkoff == 0 {
             return Ok(Vec::new());
         }
-        if inode.core.aformat != xfs_rs::InodeFormat::Local.to_u8() {
-            return Err(FsError::NotSupported);
-        }
+        let inode_size = self.superblock.inode_size as usize;
         let raw = self.raw_inode_bytes(ino)?;
         let fork = inode
             .core
-            .attr_fork_bytes(&raw, self.superblock.inode_size as usize)?
+            .attr_fork_bytes(&raw, inode_size)?
             .ok_or(FsError::Corrupted)?;
-        xfs_rs::attr::parse_local_attrs(fork)
+        if inode.core.aformat == xfs_rs::InodeFormat::Local.to_u8() {
+            return xfs_rs::attr::parse_local_attrs(fork);
+        }
+        if inode.core.aformat != xfs_rs::InodeFormat::Extents.to_u8() {
+            return Err(FsError::NotSupported);
+        }
+        // A single leaf block at attribute logical block zero; values must be
+        // inline (remote values are read-only for now).
+        let count = usize::try_from(inode.core.attr_extent_count())
+            .map_err(|_| FsError::ArithmeticOverflow)?;
+        if count == 0 || count > fork.len() / Extent::SIZE {
+            return Err(FsError::Corrupted);
+        }
+        let mut leaf_block = None;
+        for index in 0..count {
+            let offset = index * Extent::SIZE;
+            let extent = Extent::parse(&fork[offset..offset + Extent::SIZE])?;
+            if extent.file_offset == 0 {
+                leaf_block = Some(extent.start_block);
+            }
+        }
+        let leaf_block = leaf_block.ok_or(FsError::Corrupted)?;
+        let mut leaf_raw = vec![0u8; self.superblock.block_size as usize];
+        read_exact_at(
+            self.device.as_ref(),
+            leaf_block
+                .checked_mul(u64::from(self.superblock.block_size))
+                .ok_or(FsError::ArithmeticOverflow)?,
+            &mut leaf_raw,
+            self.filesystem_size,
+        )?;
+        let entries = xfs_rs::attr::parse_leaf_attrs(&leaf_raw, self.superblock.is_v5())?;
+        entries
+            .into_iter()
+            .map(|attr| {
+                if attr.flags & xfs_rs::attr::XFS_ATTR_LOCAL == 0 {
+                    return Err(FsError::NotSupported);
+                }
+                Ok(xfs_rs::attr::LocalAttr {
+                    name: attr.name,
+                    value: attr.value.ok_or(FsError::Corrupted)?,
+                    // XFS_ATTR_LOCAL describes storage, not the namespace.
+                    flags: attr.flags & !xfs_rs::attr::XFS_ATTR_LOCAL,
+                })
+            })
+            .collect()
     }
 
     fn attach_posix_acl(&self, ino: u64, inode: &Inode, info: &mut VfsFileInfo) -> FsResult<()> {

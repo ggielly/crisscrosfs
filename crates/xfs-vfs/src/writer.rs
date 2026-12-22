@@ -38,7 +38,7 @@ use xfs_rs::{
 };
 
 use crate::{
-    allocator::{BlockAllocator, ExtentOwner},
+    allocator::{BlockAllocator, ExtentOwner, FreeExtent},
     inode::inode_to_file_info,
     inode_allocator::InodeAllocator,
     inode_write::{nblocks_from_fs_blocks, serialize_inode, touch_inode},
@@ -351,6 +351,14 @@ struct InodeLocation {
     block_offset: u64,
     offset_in_block: usize,
     inode_size: usize,
+}
+
+/// One attribute entry while a fork is being mutated.
+#[derive(Debug, Clone)]
+struct AttrEntry {
+    name: Vec<u8>,
+    flags: u8,
+    value: Vec<u8>,
 }
 
 impl WriteContext<'_> {
@@ -798,6 +806,109 @@ impl WriteContext<'_> {
         self.mutate_xattr(ino, name, None)
     }
 
+    /// Read the attribute fork entries (inline values only) and block map.
+    fn read_attr_fork(
+        &self,
+        inode: &Inode,
+        raw_inode: &[u8],
+        inode_size: usize,
+    ) -> FsResult<(Vec<AttrEntry>, Vec<Extent>)> {
+        if inode.core.forkoff == 0 {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let fork = inode
+            .core
+            .attr_fork_bytes(raw_inode, inode_size)?
+            .ok_or(FsError::Corrupted)?;
+        if inode.core.aformat == xfs_rs::InodeFormat::Local.to_u8() {
+            let entries = xfs_rs::attr::parse_local_attrs(fork)?
+                .into_iter()
+                .map(|attr| AttrEntry {
+                    name: attr.name,
+                    flags: attr.flags,
+                    value: attr.value,
+                })
+                .collect();
+            return Ok((entries, Vec::new()));
+        }
+        if inode.core.aformat != xfs_rs::InodeFormat::Extents.to_u8() {
+            return Err(FsError::NotSupported);
+        }
+        let count = usize::try_from(inode.core.attr_extent_count())
+            .map_err(|_| FsError::ArithmeticOverflow)?;
+        if count == 0 || count > fork.len() / Extent::SIZE {
+            return Err(FsError::Corrupted);
+        }
+        let mut extents = Vec::with_capacity(count);
+        for index in 0..count {
+            let offset = index * Extent::SIZE;
+            extents.push(Extent::parse(&fork[offset..offset + Extent::SIZE])?);
+        }
+        coalesce_extents(&mut extents)?;
+        let leaf = extents
+            .iter()
+            .find(|extent| extent.file_offset == 0)
+            .ok_or(FsError::Corrupted)?;
+        if leaf.block_count != 1 || leaf.is_unwritten {
+            return Err(FsError::NotSupported);
+        }
+        let raw = self.read_block(leaf.start_block)?;
+        let mut entries = Vec::new();
+        for attr in xfs_rs::attr::parse_leaf_attrs(&raw, self.superblock.is_v5())? {
+            if attr.flags & xfs_rs::attr::XFS_ATTR_LOCAL == 0 {
+                // Remote values are not mutated yet.
+                return Err(FsError::NotSupported);
+            }
+            entries.push(AttrEntry {
+                name: attr.name,
+                flags: attr.flags & !xfs_rs::attr::XFS_ATTR_LOCAL,
+                value: attr.value.ok_or(FsError::Corrupted)?,
+            });
+        }
+        Ok((entries, extents))
+    }
+
+    fn attr_map_insert(extents: &mut Vec<Extent>, logical: u64, block: u64) -> FsResult<()> {
+        if extents
+            .iter()
+            .any(|extent| extent.contains_file_block(logical))
+        {
+            return Err(FsError::AlreadyExists);
+        }
+        extents.push(Extent {
+            file_offset: logical,
+            start_block: block,
+            block_count: 1,
+            is_unwritten: false,
+        });
+        coalesce_extents(extents)
+    }
+
+    fn attr_map_blocks(extents: &[Extent]) -> u64 {
+        extents
+            .iter()
+            .map(|extent| u64::from(extent.block_count))
+            .sum()
+    }
+
+    /// Free every block of an attribute-fork extent map.
+    fn release_attr_extents(&mut self, ino: u64, extents: &mut Vec<Extent>) -> FsResult<()> {
+        for extent in extents.drain(..) {
+            for index in 0..extent.block_count {
+                let logical = extent.file_offset + u64::from(index);
+                let physical = extent
+                    .start_block
+                    .checked_add(u64::from(index))
+                    .ok_or(FsError::ArithmeticOverflow)?;
+                self.allocator.free_blocks(
+                    FreeExtent::from_absolute_block(physical, 1, self.superblock.ag_blocks)?,
+                    ExtentOwner::new(ino, xfs_rs::XFS_RMAP_OFF_ATTR_FORK | logical),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     fn mutate_xattr(&mut self, ino: u64, name: &str, value: Option<&[u8]>) -> FsResult<()> {
         // XFS stores the user-namespace suffix and encodes the namespace in
         // the entry flags; the VFS presents "user.<suffix>".
@@ -806,12 +917,12 @@ impl WriteContext<'_> {
             return Err(FsError::InvalidArgument);
         }
         let storage_name = storage_name.as_bytes();
-        if value.is_some_and(|value| value.len() > u8::MAX as usize) {
-            // Shortform entries store the value length in one byte.
+        if value.is_some_and(|value| value.len() > u16::MAX as usize) {
             return Err(FsError::NotSupported);
         }
         let location = self.inode_location(ino)?;
         let inode_size = location.inode_size;
+        let block_size = self.superblock.block_size as usize;
         let mut inode = self.read_inode(ino, location)?;
         let raw_block =
             self.read_block(location.block_offset / u64::from(self.superblock.block_size))?;
@@ -822,65 +933,135 @@ impl WriteContext<'_> {
         let raw_inode = raw_block
             .get(location.offset_in_block..inode_end)
             .ok_or(FsError::Corrupted)?;
-        let fork = inode.core.attr_fork_bytes(raw_inode, inode_size)?;
-        let mut attrs = match fork {
-            None => Vec::new(),
-            Some(fork) => {
-                if inode.core.aformat != xfs_rs::InodeFormat::Local.to_u8() {
-                    return Err(FsError::NotSupported);
-                }
-                xfs_rs::attr::parse_local_attrs(fork)?
-            }
-        };
+        let (mut entries, mut extents) = self.read_attr_fork(&inode, raw_inode, inode_size)?;
+        let old_attr_blocks = Self::attr_map_blocks(&extents);
+
         match value {
             Some(value) => {
-                let entry = xfs_rs::attr::LocalAttr {
-                    name: storage_name.to_vec(),
-                    value: value.to_vec(),
-                    flags: 0,
-                };
-                if let Some(existing) = attrs.iter_mut().find(|attr| attr.name == entry.name) {
-                    *existing = entry;
+                if let Some(existing) = entries.iter_mut().find(|entry| {
+                    entry.name == storage_name && entry.flags & !xfs_rs::attr::XFS_ATTR_LOCAL == 0
+                }) {
+                    existing.value = value.to_vec();
                 } else {
-                    attrs.push(entry);
+                    entries.push(AttrEntry {
+                        name: storage_name.to_vec(),
+                        flags: 0,
+                        value: value.to_vec(),
+                    });
                 }
             }
             None => {
-                let before = attrs.len();
-                attrs.retain(|attr| attr.name != storage_name);
-                if attrs.len() == before {
+                let before = entries.len();
+                entries.retain(|entry| {
+                    !(entry.name == storage_name
+                        && entry.flags & !xfs_rs::attr::XFS_ATTR_LOCAL == 0)
+                });
+                if entries.len() == before {
                     return Err(FsError::NotFound);
                 }
             }
         }
-        let attr_bytes = xfs_rs::attr::serialize_local_attrs(&attrs)?;
+
         let core_size = inode.core.data_fork_offset();
-        // `forkoff * 8` is the data-fork size, so forkoff has a lower bound
-        // from the data fork and an upper bound from the attribute bytes.
-        let forkoff = if attrs.is_empty() {
-            0u8
-        } else {
-            let minimum = Self::data_fork_required_len(&inode)?.div_ceil(8).max(1);
-            let forkoff = u8::try_from(minimum).map_err(|_| FsError::NoSpace)?;
+        let data_required = Self::data_fork_required_len(&inode)?;
+        let min_forkoff = u8::try_from(
+            data_required
+                .div_ceil(8)
+                .max(usize::from(!entries.is_empty())),
+        )
+        .map_err(|_| FsError::NoSpace)?;
+
+        // Prefer the local shortform fork when every attribute fits.
+        let mut chosen_format = 0u8;
+        let mut fork_image = Vec::new();
+        let mut leaf_image = None;
+        if !entries.is_empty() {
+            let local_attrs: Vec<xfs_rs::attr::LocalAttr> = entries
+                .iter()
+                .map(|entry| xfs_rs::attr::LocalAttr {
+                    name: entry.name.clone(),
+                    value: entry.value.clone(),
+                    flags: entry.flags,
+                })
+                .collect();
+            if let Ok(local) = xfs_rs::attr::serialize_local_attrs(&local_attrs) {
+                let attr_capacity = inode_size
+                    .checked_sub(core_size)
+                    .and_then(|value| value.checked_sub(usize::from(min_forkoff) * 8))
+                    .ok_or(FsError::NoSpace)?;
+                if attr_capacity >= local.len() {
+                    chosen_format = xfs_rs::InodeFormat::Local.to_u8();
+                    fork_image = local;
+                }
+            }
+        }
+
+        if !entries.is_empty() && fork_image.is_empty() {
+            // Leaf layout: one leaf block at logical 0, values inline.
+            if !extents.iter().any(|extent| extent.file_offset == 0) {
+                let allocation = self
+                    .allocator
+                    .allocate_blocks(1, ExtentOwner::new(ino, xfs_rs::XFS_RMAP_OFF_ATTR_FORK))?;
+                let block = allocation.to_absolute_block(self.superblock.ag_blocks)?;
+                Self::attr_map_insert(&mut extents, 0, block)?;
+            }
+            let leaf_block = extents
+                .iter()
+                .find(|extent| extent.file_offset == 0)
+                .ok_or(FsError::Corrupted)?
+                .start_block;
+            let leaf_attrs: Vec<xfs_rs::attr::LeafAttr> = entries
+                .iter()
+                .map(|entry| xfs_rs::attr::LeafAttr {
+                    name: entry.name.clone(),
+                    flags: entry.flags | xfs_rs::attr::XFS_ATTR_LOCAL,
+                    value: Some(entry.value.clone()),
+                    value_block: 0,
+                    value_len: u32::try_from(entry.value.len()).unwrap_or(u32::MAX),
+                })
+                .collect();
+            let raw_leaf = xfs_rs::attr::serialize_leaf_attrs(
+                &leaf_attrs,
+                block_size,
+                self.superblock.is_v5(),
+                self.disk_address(leaf_block)?,
+                ino,
+                self.superblock.metadata_uuid(),
+                self.journal.current_lsn(),
+            )?;
+            leaf_image = Some((leaf_block, raw_leaf));
+            for extent in &extents {
+                fork_image.extend_from_slice(&extent.to_bytes_checked()?);
+            }
             let attr_capacity = inode_size
                 .checked_sub(core_size)
-                .and_then(|value| value.checked_sub(usize::from(forkoff) * 8))
+                .and_then(|value| value.checked_sub(usize::from(min_forkoff) * 8))
                 .ok_or(FsError::NoSpace)?;
-            if attr_capacity < attr_bytes.len() {
+            if attr_capacity < fork_image.len() {
                 return Err(FsError::NoSpace);
             }
-            forkoff
-        };
-        inode.core.forkoff = forkoff;
-        inode.core.aformat = if attrs.is_empty() {
-            0
-        } else {
-            xfs_rs::InodeFormat::Local.to_u8()
-        };
-        inode.core.anextents = 0;
-        if inode.core.nrext64_anextents.is_some() {
-            inode.core.nrext64_anextents = Some(0);
+            chosen_format = xfs_rs::InodeFormat::Extents.to_u8();
         }
+
+        if chosen_format != xfs_rs::InodeFormat::Extents.to_u8() {
+            self.release_attr_extents(ino, &mut extents)?;
+        }
+        let new_attr_blocks = Self::attr_map_blocks(&extents);
+        inode.core.forkoff = if entries.is_empty() { 0 } else { min_forkoff };
+        inode.core.aformat = chosen_format;
+        inode.core.anextents = u16::try_from(extents.len()).map_err(|_| FsError::FileTooLarge)?;
+        if inode.core.nrext64_anextents.is_some() {
+            inode.core.nrext64_anextents = Some(u32::try_from(extents.len()).unwrap_or(u32::MAX));
+        }
+        let basic_blocks = u64::from(self.superblock.block_size / 512);
+        let delta = (i128::from(new_attr_blocks) - i128::from(old_attr_blocks))
+            .checked_mul(i128::from(basic_blocks))
+            .ok_or(FsError::ArithmeticOverflow)?;
+        let nblocks = i128::from(inode.core.nblocks) + delta;
+        if nblocks < 0 {
+            return Err(FsError::Corrupted);
+        }
+        inode.core.nblocks = u64::try_from(nblocks).map_err(|_| FsError::Corrupted)?;
         touch_inode(
             &mut inode.core,
             self.superblock.has_bigtime(),
@@ -888,9 +1069,27 @@ impl WriteContext<'_> {
             false,
             true,
         )?;
-        let attr_image: &[u8] = if attrs.is_empty() { &[] } else { &attr_bytes };
+
         let mut batch = WriteBatch::new();
-        self.stage_inode_with_attr(&mut batch, ino, location, &inode, Some(attr_image))?;
+        if let Some((block, raw)) = leaf_image {
+            let offset = block
+                .checked_mul(u64::from(self.superblock.block_size))
+                .ok_or(FsError::ArithmeticOverflow)?;
+            batch.stage(
+                self.device.as_ref(),
+                offset,
+                raw,
+                MetadataKind::Btree,
+                self.filesystem_size,
+            )?;
+        }
+        self.stage_inode_with_attr(
+            &mut batch,
+            ino,
+            location,
+            &inode,
+            Some(fork_image.as_slice()),
+        )?;
         self.commit_batch(&mut batch)
     }
 

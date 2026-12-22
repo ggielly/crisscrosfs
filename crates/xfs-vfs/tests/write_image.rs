@@ -707,6 +707,59 @@ fn local_xattrs_can_be_set_replaced_and_removed() {
 }
 
 #[test]
+fn xattrs_convert_to_a_leaf_fork_and_back() {
+    let Some(fixture) = fixture_path() else {
+        return;
+    };
+    let temp = tempfile::NamedTempFile::new().unwrap();
+    std::fs::copy(fixture, temp.path()).unwrap();
+    let Some(fs) = open_writable_fixture(temp.path()) else {
+        return;
+    };
+    let root = fs.root_inode();
+    let file = fs.create_file(root, "leaf-xattr.txt", 0o644).unwrap();
+    fs.write(file.ino, 0, b"payload").unwrap();
+    fs.flush_file(file.ino).unwrap();
+
+    // Two large-ish values no longer fit in the shortform fork.
+    let first = vec![0x11; 200];
+    let second = vec![0x22; 200];
+    fs.set_xattr(file.ino, "user.alpha", &first).unwrap();
+    fs.set_xattr(file.ino, "user.beta", &second).unwrap();
+    {
+        let inode = raw_inode(temp.path(), file.ino).unwrap().1;
+        assert_eq!(
+            inode.core.aformat,
+            xfs_rs::InodeFormat::Extents.to_u8(),
+            "the fork must have grown into a leaf block"
+        );
+        assert!(inode.core.attr_extent_count() >= 1);
+    }
+    assert_eq!(fs.get_xattr(file.ino, "user.alpha").unwrap(), first);
+    assert_eq!(fs.get_xattr(file.ino, "user.beta").unwrap(), second);
+    assert_eq!(read_all(&fs, file.ino, 7), b"payload");
+
+    // Removing one brings everything back into the shortform fork and frees
+    // the leaf block.
+    fs.remove_xattr(file.ino, "user.beta").unwrap();
+    {
+        let inode = raw_inode(temp.path(), file.ino).unwrap().1;
+        assert_eq!(inode.core.aformat, xfs_rs::InodeFormat::Local.to_u8());
+        assert_eq!(inode.core.attr_extent_count(), 0);
+    }
+    assert_eq!(fs.get_xattr(file.ino, "user.alpha").unwrap(), first);
+
+    fs.remove_xattr(file.ino, "user.alpha").unwrap();
+    assert_eq!(raw_inode(temp.path(), file.ino).unwrap().1.core.forkoff, 0);
+    fs.shutdown().unwrap();
+    drop(fs);
+
+    let reopened = XfsVfs::read_only(Arc::new(FileDevice::open(temp.path()).unwrap())).unwrap();
+    assert!(reopened.list_xattr(file.ino).unwrap().is_empty());
+    assert_eq!(read_all(&reopened, file.ino, 7), b"payload");
+}
+
+#[test]
 fn unpinning_the_last_handle_reclaims_an_unlinked_inode() {
     let Some(fixture) = fixture_path() else {
         return;
