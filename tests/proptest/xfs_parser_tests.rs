@@ -1,6 +1,9 @@
 use proptest::prelude::*;
 use xfs_rs::{
+    dir_write::parse_block_directory,
+    directory::parse_shortform_directory,
     freespace::{AllocBtreeBlock, AllocKey, AllocPtr, AllocRec},
+    log_format::{decode_record, decode_record_header},
     superblock::Superblock,
 };
 
@@ -58,5 +61,38 @@ proptest! {
         data in proptest::collection::vec(any::<u8>(), 0..4096)
     ) {
         let _ = AllocBtreeBlock::parse(&data, true);
+    }
+
+    // ── Log and directory decoders also consume untrusted bytes ──────────
+
+    #[test]
+    fn log_record_decode_never_panics(
+        data in proptest::collection::vec(any::<u8>(), 0..2048)
+    ) {
+        let uuid = [0u8; 16];
+        let _ = decode_record_header(&data, uuid);
+        let _ = decode_record(&data, uuid);
+    }
+
+    #[test]
+    fn shortform_directory_parse_never_panics(
+        data in proptest::collection::vec(any::<u8>(), 0..4096),
+        has_ftype: bool
+    ) {
+        if let Ok((_, entries)) = parse_shortform_directory(&data, has_ftype) {
+            for (index, entry) in entries.enumerate() {
+                if index >= 1024 || entry.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn block_directory_parse_never_panics(
+        data in proptest::collection::vec(any::<u8>(), 0..4096),
+        has_ftype: bool
+    ) {
+        let _ = parse_block_directory(&data, has_ftype);
     }
 }

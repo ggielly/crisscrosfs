@@ -198,16 +198,23 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
 ```
 
-The suite includes real XFS v5 fixtures under `test-images/`, VFS read/readdir regressions, and `crates/xfs-vfs/tests/write_image.rs`, which mutates only a disposable temporary copy. The bundled fixtures are formatted with reflink/refcount enabled, which the experimental writer refuses, so writable integration tests report a skip unless `test-images/xfs-16M.img` is replaced by an image without reflink, rmapbt, and sparse-inode features. The write test covers allocation, sparse writes, truncate, BMBT conversion, directory growth, namespace operations, the delalloc backpressure flush, clean shutdown, and read-only reopen. A real WinFsp mount in a Windows VM and Linux `xfs_repair` validation are still required before release.
+The suite includes real XFS v5 fixtures under `test-images/`, VFS read/readdir regressions, and `crates/xfs-vfs/tests/write_image.rs`, which mutates only a disposable temporary copy. The bundled fixtures are formatted with RMAPBT enabled, which the experimental writer refuses, so writable integration tests report a skip unless `test-images/xfs-16M.img` is replaced by an image without rmapbt (and, where present, reflink). Sparse-inode filesystems are supported. The write test covers allocation, sparse writes, truncate, BMBT conversion, directory growth, namespace operations, the delalloc backpressure flush, clean shutdown, and read-only reopen. A real WinFsp mount in a Windows VM and Linux `xfs_repair` validation are still required before release.
 
 ## Fuzzing
 
 ```powershell
 cargo install cargo-fuzz --locked
 cargo fuzz run superblock_fuzz
+cargo fuzz run log_record_fuzz
+cargo fuzz run inode_fuzz
+cargo fuzz run directory_fuzz
 ```
+The fuzz workspace is checked (`cargo check --manifest-path fuzz/Cargo.toml`), but running libFuzzer needs a sanitizer-capable nightly toolchain; the MSVC nightly used here does not ship the ASan runtime. The same decoders are also exercised by the proptest suite, which runs on every `cargo test`.
 
 ## Documentation
+
+Design notes live in `docs/`; start with [`docs/write-path.md`](docs/write-path.md)
+for the writable-image transaction, allocator and recovery model.
 
 ```powershell
 cargo doc --workspace --document-private-items --open

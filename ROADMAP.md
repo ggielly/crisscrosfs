@@ -129,7 +129,7 @@ The writer fails closed for these cases:
 ### Priority 3: hardening and performance
 
 1. Stress allocation, fragmentation, filesystem-full, and rollback paths.
-2. Add writer fuzz targets and malformed-metadata transaction tests.
+2. Add writer fuzz targets and malformed-metadata transaction tests; parser targets (superblock, log record, inode, directory) and matching proptests exist.
 3. Reduce directory rebuild amplification with in-place mutation where safe.
 4. Benchmark BMBT, allocation-tree, and journal paths on larger images.
 5. Keep physical-device writes disabled until exclusive-access and dismount semantics are proven.

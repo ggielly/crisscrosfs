@@ -1,0 +1,94 @@
+# Writable image path
+
+This note describes how a metadata mutation reaches the XFS image, which
+invariants the code enforces, and which parts still need external validation.
+It complements `README.md` (user-facing limits) and `ROADMAP.md` (priorities).
+
+## Layers
+
+```text
+fs-winfsp-glue  WinFsp callbacks, mount policy, ACL mapping, disk sources
+      │
+      ▼
+xfs-vfs         XfsVfs, inode/directory caches, writer, allocators, journal
+      │
+      ▼
+xfs-rs          on-disk codecs: superblock, inode, btree, dir, log, attr
+```
+
+`XfsVfs` in `crates/xfs-vfs/src/filesystem.rs` implements the
+`VfsFileSystem` trait from `fs-abstraction`. Only regular image files are
+mounted writable; physical disks, partitions and Windows volume paths are
+read-only by construction.
+
+## Transaction lifecycle
+
+A mutation (create, write, unlink, rename, truncate, timestamp) runs under the
+metadata write lock and the per-inode lock, then:
+
+1. **Prepare.** Data blocks are allocated through `BlockAllocator`,
+   delalloc blocks are staged, inodes are read, mutated and serialized, and
+   directory blocks are rebuilt in memory. New metadata is staged in a
+   `WriteBatch`, keyed by byte offset. Staging the same offset again replaces
+   the image but keeps the original bytes for rollback.
+2. **Stage metadata.** `allocator.stage`, `inode_allocator.stage` and
+   `stage_superblock` write the mutated free-space trees, AGI/AGF sectors,
+   inode B+trees and superblock counters into the same batch.
+3. **Commit to the log.** `WriteBatch` turns the buffers into XFS log buffer
+   items plus logical inode items and hands them to `Journal::commit` (or
+   `commit_group`). The record is encoded, written and flushed. Only after
+   that flush is the metadata applied, and the applied metadata is flushed
+   again before the tail advances.
+4. **Finish.** `finish_transaction` clears the transaction-local counters of
+   both allocators. If anything fails, the journal is poisoned and the mount
+   refuses further writes; remount recovery replays the durable record.
+
+Data blocks are written before the committing record and restored from
+`data_rollback` if preparation fails before the record is durable.
+
+## Allocator accounting
+
+- `BlockAllocator` keeps a per-AG model of free extents. BNO and CNT are
+  cross-checked on load, mutated together, and rebuilt with the canonical
+  short-B+tree planner. `free_block_delta` feeds `sb_fdblocks`.
+- `InodeAllocator` keeps per-AG AGI state plus INOBT (and FINOBT) records.
+  `agi_count` and `sb_icount` count the inodes that *exist* in chunks;
+  `agi_freecount` and `sb_ifree` count the free ones. Allocating or freeing an
+  inode in an existing chunk therefore changes only the free counts. Creating
+  a chunk adds 64 to both the total and the free counts.
+- New chunks are allocated on an `sb_inoalignmt` boundary, initialized with
+  valid empty inode images (magic, version, `di_next_unlinked`, and on v5
+  `di_ino`, `di_uuid` and CRC), and linked into INOBT/FINOBT/AGI in the same
+  transaction. The inode images are written and flushed first: until the
+  linking transaction commits those blocks are still free, so a crash can
+  only leave inode bytes in free space. This also keeps a whole chunk out of
+  the 32 KiB log record.
+- Chunk creation is skipped for an AG whose INOBT/FINOBT cannot hold the new
+  record without growing; growing the inode B+trees is not implemented.
+
+## Log and recovery
+
+`Journal` writes standard v2 records (512-byte header, native-endian items,
+cycle stamps, CRC32C) and wraps to the next cycle when a record does not fit.
+Recovery scans the physical log, replays committed buffer and logical inode
+items up to the last clean-unmount record, and refuses active logs that wrapped
+without a clean unmount instead of replaying a partial range. Read-only mounts
+never replay; they only warn when replay would be needed.
+
+Not implemented: multi-record transaction continuation, `XFS_BLF_INODE_BUF`
+next-unlinked processing, the cancellation table, and per-item on-disk LSN
+comparison.
+
+## Testing
+
+- Unit tests cover codecs, allocator math, transaction staging, journal
+  framing/replay and inode-chunk initialization/accounting.
+- Proptests and fuzz targets feed malformed bytes to the superblock, inode,
+  log-record and directory decoders; they must never panic.
+- `crates/xfs-vfs/tests/write_image.rs` runs against a disposable copy of a
+  real image. The bundled fixtures have RMAPBT, which the writer refuses, so
+  most writable tests skip here; an image without rmapbt/reflink is needed to
+  run them.
+- Still required before release: `xfs_repair -n` after the write suite, a Linux
+  mount/verify/unmount round trip, a real WinFsp writable mount, and crash
+  injection between log force and metadata apply.
