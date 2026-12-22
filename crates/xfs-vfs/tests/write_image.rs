@@ -508,6 +508,46 @@ fn large_write_is_flushed_past_the_per_file_delalloc_cap() {
 }
 
 #[test]
+fn filesystem_full_error_leaves_the_mount_usable() {
+    let Some(fixture) = fixture_path() else {
+        return;
+    };
+    let temp = tempfile::NamedTempFile::new().unwrap();
+    std::fs::copy(fixture, temp.path()).unwrap();
+    let Some(fs) = open_writable_fixture(temp.path()) else {
+        return;
+    };
+    let created = fs.create_file(fs.root_inode(), "full.bin", 0o644).unwrap();
+    let chunk = vec![0x5A; 1024 * 1024];
+    let mut written = 0u64;
+    let mut failure = None;
+    for _ in 0..64 {
+        match fs.write(created.ino, written, &chunk) {
+            Ok(count) => written += count as u64,
+            Err(error) => {
+                failure = Some(error);
+                break;
+            }
+        }
+    }
+    let failure = failure.expect("the fixture cannot hold 64 MiB");
+    assert!(
+        matches!(failure, FsError::NoSpace | FsError::OutOfMemory),
+        "unexpected allocation failure: {failure:?}"
+    );
+    assert!(written > 0);
+
+    // The failed transaction must not wedge the mount.
+    let size = fs.stat(created.ino).unwrap().size;
+    assert!(size >= written);
+    fs.set_size(created.ino, 0).unwrap();
+    let info = fs.write_with_info(created.ino, 0, b"after full").unwrap();
+    assert_eq!(info.1.size, 10);
+    assert_eq!(read_all(&fs, created.ino, 10), b"after full");
+    fs.shutdown().unwrap();
+}
+
+#[test]
 fn creating_files_past_the_free_inodes_allocates_a_new_chunk() {
     let Some(fixture) = fixture_path() else {
         return;
@@ -545,6 +585,17 @@ fn creating_files_past_the_free_inodes_allocates_a_new_chunk() {
             .unwrap_or_else(|error| panic!("lookup chunk-{index:04}: {error:?}"));
     }
     fs.shutdown().unwrap();
+    drop(fs);
+
+    // A writable reopen reloads the AGI/INOBT/FINOBT and free-space trees,
+    // which cross-check their counters. Allocating one more inode proves the
+    // new chunk is consistent on disk, not just in memory.
+    let reopened =
+        XfsVfs::with_options(Arc::new(FileDevice::open(temp.path()).unwrap()), false).unwrap();
+    reopened
+        .create_file(root, "chunk-after-reopen", 0o644)
+        .unwrap();
+    reopened.shutdown().unwrap();
 }
 
 #[test]

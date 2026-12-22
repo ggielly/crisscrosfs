@@ -50,6 +50,13 @@ impl InodeRecord {
         }
     }
 
+    fn physical_inodes(&self) -> u32 {
+        match self {
+            Self::Full(_) => XFS_INODES_PER_CHUNK,
+            Self::Sparse(record) => u32::from(record.inode_count),
+        }
+    }
+
     fn first_free_inode(&self) -> Option<u32> {
         match self {
             Self::Full(record) => record.first_free_inode(),
@@ -770,6 +777,38 @@ impl InodeAllocator {
             } else {
                 (None, Vec::new())
             };
+            // The AGI counters must describe exactly the chunks in the
+            // inode B+trees; a mismatch means the metadata is corrupt and
+            // mutating it would compound the error.
+            let physical: u64 = ibt_records
+                .iter()
+                .map(|record| u64::from(record.physical_inodes()))
+                .sum();
+            let free: u64 = ibt_records
+                .iter()
+                .map(|record| u64::from(record.free_count()))
+                .sum();
+            if physical != u64::from(agi.inode_count) || free != u64::from(agi.free_inode_count) {
+                return Err(FsError::Corrupted);
+            }
+            if fibt.is_some() {
+                let fibt_free: u64 = fibt_records
+                    .iter()
+                    .map(|record| u64::from(record.free_count()))
+                    .sum();
+                if fibt_free != u64::from(agi.free_inode_count) {
+                    return Err(FsError::Corrupted);
+                }
+                for record in &fibt_records {
+                    let matching = ibt_records
+                        .iter()
+                        .find(|candidate| candidate.start_ino() == record.start_ino())
+                        .ok_or(FsError::Corrupted)?;
+                    if matching.free_count() != record.free_count() {
+                        return Err(FsError::Corrupted);
+                    }
+                }
+            }
             self.states.insert(
                 ag,
                 AgState {
