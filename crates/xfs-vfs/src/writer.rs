@@ -1072,11 +1072,10 @@ impl WriteContext<'_> {
     fn mutate_xattr(&mut self, ino: u64, name: &str, value: Option<&[u8]>) -> FsResult<()> {
         // XFS stores the user-namespace suffix and encodes the namespace in
         // the entry flags; the VFS presents "user.<suffix>".
-        let storage_name = name.strip_prefix("user.").ok_or(FsError::NotSupported)?;
-        if storage_name.is_empty() || storage_name.len() > 255 || storage_name.contains('\0') {
+        let (namespace, storage_name) = crate::xattr::namespace_from_name(name)?;
+        if storage_name.is_empty() || storage_name.len() > 255 || storage_name.contains(&0) {
             return Err(FsError::InvalidArgument);
         }
-        let storage_name = storage_name.as_bytes();
         if value.is_some_and(|value| value.len() > u16::MAX as usize) {
             return Err(FsError::NotSupported);
         }
@@ -1100,7 +1099,8 @@ impl WriteContext<'_> {
         match value {
             Some(value) => {
                 if let Some(index) = entries.iter().position(|entry| {
-                    entry.name == storage_name && entry.flags & !xfs_rs::attr::XFS_ATTR_LOCAL == 0
+                    entry.name == storage_name
+                        && entry.flags & !xfs_rs::attr::XFS_ATTR_LOCAL == namespace
                 }) {
                     let old = entries.remove(index);
                     if let Some((block, len)) = old.remote {
@@ -1109,14 +1109,15 @@ impl WriteContext<'_> {
                 }
                 entries.push(AttrEntry {
                     name: storage_name.to_vec(),
-                    flags: 0,
+                    flags: namespace,
                     value: value.to_vec(),
                     remote: None,
                 });
             }
             None => {
                 let Some(index) = entries.iter().position(|entry| {
-                    entry.name == storage_name && entry.flags & !xfs_rs::attr::XFS_ATTR_LOCAL == 0
+                    entry.name == storage_name
+                        && entry.flags & !xfs_rs::attr::XFS_ATTR_LOCAL == namespace
                 }) else {
                     return Err(FsError::NotFound);
                 };

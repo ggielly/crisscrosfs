@@ -1583,24 +1583,17 @@ impl VfsFileSystem for XfsVfs {
         self.local_attrs(ino)?
             .into_iter()
             .map(|attr| {
-                let prefix = if attr.flags & xfs_rs::attr::XFS_ATTR_ROOT != 0 {
-                    "system."
-                } else if attr.flags & xfs_rs::attr::XFS_ATTR_SECURE != 0 {
-                    "security."
-                } else {
-                    "user."
-                };
                 let name = String::from_utf8(attr.name).map_err(|_| FsError::Corrupted)?;
-                Ok(format!("{prefix}{name}"))
+                Ok(crate::xattr::name_from_flags(&name, attr.flags))
             })
             .collect()
     }
 
     fn get_xattr(&self, ino: u64, name: &str) -> FsResult<Vec<u8>> {
-        let suffix = name.strip_prefix("user.").ok_or(FsError::NotSupported)?;
+        let (namespace, suffix) = crate::xattr::namespace_from_name(name)?;
         self.local_attrs(ino)?
             .into_iter()
-            .find(|attr| attr.flags == 0 && attr.name == suffix.as_bytes())
+            .find(|attr| attr.flags == namespace && attr.name == suffix)
             .map(|attr| attr.value)
             .ok_or(FsError::NotFound)
     }

@@ -850,6 +850,36 @@ fn attribute_fork_btree_mutation_round_trips() {
 }
 
 #[test]
+fn non_user_attribute_namespaces_round_trip() {
+    let Some(fixture) = fixture_path() else {
+        return;
+    };
+    let temp = tempfile::NamedTempFile::new().unwrap();
+    std::fs::copy(fixture, temp.path()).unwrap();
+    let Some(fs) = open_writable_fixture(temp.path()) else {
+        return;
+    };
+    let file = fs
+        .create_file(fs.root_inode(), "namespaces.txt", 0o644)
+        .unwrap();
+    fs.set_xattr(file.ino, "trusted.demo", b"trusted").unwrap();
+    fs.set_xattr(file.ino, "security.demo", b"security")
+        .unwrap();
+    assert_eq!(fs.get_xattr(file.ino, "trusted.demo").unwrap(), b"trusted");
+    assert_eq!(
+        fs.get_xattr(file.ino, "security.demo").unwrap(),
+        b"security"
+    );
+    let names = fs.list_xattr(file.ino).unwrap();
+    assert!(names.iter().any(|name| name == "trusted.demo"));
+    assert!(names.iter().any(|name| name == "security.demo"));
+    fs.remove_xattr(file.ino, "trusted.demo").unwrap();
+    fs.remove_xattr(file.ino, "security.demo").unwrap();
+    assert!(fs.list_xattr(file.ino).unwrap().is_empty());
+    fs.shutdown().unwrap();
+}
+
+#[test]
 fn unpinning_the_last_handle_reclaims_an_unlinked_inode() {
     let Some(fixture) = fixture_path() else {
         return;

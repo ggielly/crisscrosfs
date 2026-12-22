@@ -57,6 +57,7 @@ mod name_mangling;
 mod read_ops;
 mod transaction;
 mod writer;
+mod xattr;
 
 // The legacy write_ops module remains uncompiled. The active transactional
 // implementation is writer.rs; read_only constructors never expose it.

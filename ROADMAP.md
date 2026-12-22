@@ -1,6 +1,6 @@
 # CrissCrossFS Implementation Roadmap
 
-> **Version**: 7.2
+> **Version**: 7.3
 > **Last Updated**: 2026-12-22
 > **Overall Status**: 🚧 Experimental read/write image support
 
@@ -88,7 +88,6 @@ The writer fails closed for these cases:
 - New chunks are unavailable on allocation groups whose free space cannot satisfy the chunk alignment.
 - Realtime or quota-enabled filesystems.
 - REFCOUNBT mutation, including shared-refcount and CoW staging extents.
-- Namespaces other than `user.*` (attribute bmbt forks are now mutable).
 - Physical-device writes and service auto-mount writes.
 
 ### Validation status
@@ -133,7 +132,7 @@ The writer fails closed for these cases:
 2. Validate RMAP updates against a real RMAPBT image (`mkfs.xfs -m rmapbt=1` on Linux).
 3. Add refcount-record mutation and CoW staging only with a complete reflink transaction model.
 4. Add crash-injection coverage for recovery across a log wrap.
-5. Add non-user attribute namespaces and validate the bmbt path with a forced-btree image.
+5. Validate attribute namespaces and force the bmbt path with a dedicated layout or image.
 
 ### Priority 3: hardening and performance
 
