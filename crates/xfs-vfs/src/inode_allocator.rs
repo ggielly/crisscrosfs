@@ -97,6 +97,9 @@ struct AgState {
     ibt_extra: Vec<u32>,
     /// Blocks allocated in this transaction to grow FINOBT.
     fibt_extra: Vec<u32>,
+    /// Chunk blocks released by chunk removal, returned to free space at
+    /// staging time.
+    pending_chunk_free: Vec<u32>,
     dirty: bool,
 }
 
@@ -498,7 +501,13 @@ impl InodeAllocator {
     }
 
     /// Mark an inode free in its existing chunk.
+    ///
+    /// A chunk whose every physical inode is free is removed from
+    /// INOBT/FINOBT, its AGI/superblock counters are decremented, and its
+    /// blocks are queued for release to the allocator at staging time.
     pub fn free_inode(&mut self, ino: u64) -> FsResult<()> {
+        let ag_blocks = self.sb.ag_blocks;
+        let inode_per_block_log = self.sb.inode_per_block_log;
         let shift = u32::from(self.sb.ag_block_log) + u32::from(self.sb.inode_per_block_log);
         let ag = (ino >> shift) as u32;
         let ag_ino = (ino & ((1u64 << shift) - 1)) as u32;
@@ -543,8 +552,98 @@ impl InodeAllocator {
             .checked_add(1)
             .ok_or(FsError::Corrupted)?;
         state.dirty = true;
-        self.free_inode_delta += 1;
+
+        let mut released_free = 0i128;
+        let mut released_count = 0i128;
+        let physical = state.ibt_records[index].physical_inodes();
+        if state.ibt_records[index].free_count() == physical {
+            let start_ino = state.ibt_records[index].start_ino();
+            let holemask = match &state.ibt_records[index] {
+                InodeRecord::Full(_) => 0,
+                InodeRecord::Sparse(record) => record.holemask,
+            };
+            let blocks = Self::chunk_blocks(
+                ag_blocks,
+                inode_per_block_log,
+                start_ino,
+                physical,
+                holemask,
+            )?;
+            state.ibt_records.remove(index);
+            if let Some(fibt_index) = state
+                .fibt_records
+                .iter()
+                .position(|record| record.start_ino() == start_ino)
+            {
+                state.fibt_records.remove(fibt_index);
+            }
+            state.agi.inode_count = state
+                .agi
+                .inode_count
+                .checked_sub(physical)
+                .ok_or(FsError::Corrupted)?;
+            state.agi.free_inode_count = state
+                .agi
+                .free_inode_count
+                .checked_sub(physical)
+                .ok_or(FsError::Corrupted)?;
+            let chunk_end = start_ino.saturating_add(XFS_INODES_PER_CHUNK);
+            if (start_ino..chunk_end).contains(&state.agi.recent_inode) {
+                state.agi.recent_inode = NULLAGINO;
+            }
+            if (start_ino..chunk_end).contains(&state.agi.dir_inode) {
+                state.agi.dir_inode = NULLAGINO;
+            }
+            state.pending_chunk_free.extend(blocks);
+            released_free = -i128::from(physical);
+            released_count = -i128::from(physical);
+        }
+        self.free_inode_delta += 1 + released_free;
+        self.inode_count_delta += released_count;
         Ok(())
+    }
+
+    /// AG-relative blocks that hold at least one physical inode of a chunk.
+    ///
+    /// A sparse chunk's holes describe absent inodes, so a block is allocated
+    /// only when one of its inodes is not a hole.
+    fn chunk_blocks(
+        ag_blocks: u32,
+        inode_per_block_log: u8,
+        start_ino: u32,
+        physical: u32,
+        holemask: u16,
+    ) -> FsResult<Vec<u32>> {
+        let inodes_per_block = 1u32
+            .checked_shl(u32::from(inode_per_block_log))
+            .filter(|value| *value != 0)
+            .ok_or(FsError::Corrupted)?;
+        if !XFS_INODES_PER_CHUNK.is_multiple_of(inodes_per_block) || physical > XFS_INODES_PER_CHUNK
+        {
+            return Err(FsError::Corrupted);
+        }
+        let blocks_per_chunk = XFS_INODES_PER_CHUNK / inodes_per_block;
+        let start_block = start_ino >> inode_per_block_log;
+        if u64::from(start_block) + u64::from(blocks_per_chunk) > u64::from(ag_blocks) {
+            return Err(FsError::Corrupted);
+        }
+        let mut blocks = Vec::new();
+        for block_index in 0..blocks_per_chunk {
+            let first = block_index * inodes_per_block;
+            let present = holemask == 0
+                || (0..inodes_per_block).any(|slot| {
+                    let inode_index = first + slot;
+                    holemask & (1u16 << (inode_index / 4)) == 0
+                });
+            if present {
+                blocks.push(
+                    start_block
+                        .checked_add(block_index)
+                        .ok_or(FsError::ArithmeticOverflow)?,
+                );
+            }
+        }
+        Ok(blocks)
     }
 
     /// Insert an AG-relative inode at the head of its AGI unlinked bucket.
@@ -687,6 +786,16 @@ impl InodeAllocator {
         let device = self.device.clone();
         let filesystem_size = self.filesystem_size;
         for (&ag, state) in self.states.iter_mut().filter(|(_, state)| state.dirty) {
+            // Removed chunks are released before the free-space trees are
+            // rebuilt by the block allocator in the same transaction.
+            let pending = std::mem::take(&mut state.pending_chunk_free);
+            for block in pending {
+                allocator.free_blocks(FreeExtent {
+                    ag_num: ag,
+                    ag_block: block,
+                    block_count: 1,
+                })?;
+            }
             let ibt_records: Vec<Vec<u8>> = state
                 .ibt_records
                 .iter()
@@ -957,6 +1066,7 @@ impl InodeAllocator {
                     fibt_records,
                     ibt_extra: Vec::new(),
                     fibt_extra: Vec::new(),
+                    pending_chunk_free: Vec::new(),
                     dirty: false,
                 },
             );
@@ -1097,6 +1207,7 @@ mod tests {
                 fibt_records: Vec::new(),
                 ibt_extra: Vec::new(),
                 fibt_extra: Vec::new(),
+                pending_chunk_free: Vec::new(),
                 dirty: false,
             },
         );
@@ -1156,11 +1267,81 @@ mod tests {
         allocator.free_inode(ino).unwrap();
         {
             let state = &allocator.states[&0];
-            assert_eq!(state.agi.inode_count, 64);
-            assert_eq!(state.agi.free_inode_count, 64);
+            // The chunk had no inode in use any more, so it is removed.
+            assert!(state.ibt_records.is_empty());
+            assert_eq!(state.agi.inode_count, 0);
+            assert_eq!(state.agi.free_inode_count, 0);
+            // 64-inode chunk at agino 64: blocks 4..8 of a 16-inode block AG.
+            assert_eq!(state.pending_chunk_free, vec![4, 5, 6, 7]);
         }
-        assert_eq!(allocator.free_inode_delta(), 0);
-        assert_eq!(allocator.inode_count_delta(), 0);
+        assert_eq!(allocator.free_inode_delta(), -64);
+        assert_eq!(allocator.inode_count_delta(), -64);
+    }
+
+    #[test]
+    fn removing_a_chunk_returns_its_blocks_to_free_space() {
+        let device = MemoryDevice::new(1 << 20);
+        let sb = test_superblock();
+        let mut allocator = InodeAllocator::new(device, sb.clone()).unwrap();
+        allocator.states.insert(
+            0,
+            AgState {
+                agi: test_agi(),
+                ibt: ShortBtreeSnapshot {
+                    records: Vec::new(),
+                    blocks: vec![8],
+                    root_level: 0,
+                },
+                ibt_records: vec![InodeRecord::Full(InodeBtreeRec {
+                    start_ino: 64,
+                    free_count: 63,
+                    free_bitmap: !(1u64 << 63),
+                })],
+                fibt: None,
+                fibt_records: Vec::new(),
+                ibt_extra: Vec::new(),
+                fibt_extra: Vec::new(),
+                pending_chunk_free: Vec::new(),
+                dirty: true,
+            },
+        );
+        {
+            let state = allocator.states.get_mut(&0).unwrap();
+            state.agi.inode_root = 8;
+            state.agi.inode_level = 1;
+            state.agi.inode_count = 64;
+            state.agi.free_inode_count = 63;
+        }
+
+        // Free the last allocated inode of the chunk.
+        allocator.free_inode(64).unwrap();
+        {
+            let state = &allocator.states[&0];
+            assert!(state.ibt_records.is_empty());
+            assert_eq!(state.pending_chunk_free, vec![4, 5, 6, 7]);
+        }
+
+        let mut blocks = BlockAllocator::new(Arc::new(NoIoDevice), sb).unwrap();
+        blocks.insert_test_ag(
+            0,
+            vec![xfs_rs::freespace::AllocRec {
+                start_block: 200,
+                block_count: 10,
+            }],
+        );
+        let mut batch = WriteBatch::new();
+        allocator.stage(&mut batch, &mut blocks).unwrap();
+
+        assert_eq!(
+            blocks.free_block_delta(),
+            4,
+            "all four chunk blocks must be returned to free space"
+        );
+        let state = &allocator.states[&0];
+        assert!(state.pending_chunk_free.is_empty());
+        assert!(state.ibt_records.is_empty());
+        assert_eq!(state.agi.inode_count, 0);
+        assert_eq!(state.agi.free_inode_count, 0);
     }
 
     #[test]
@@ -1236,6 +1417,7 @@ mod tests {
                 fibt_records: Vec::new(),
                 ibt_extra: Vec::new(),
                 fibt_extra: Vec::new(),
+                pending_chunk_free: Vec::new(),
                 dirty: false,
             },
         );
@@ -1318,6 +1500,7 @@ mod tests {
                 fibt_records: Vec::new(),
                 ibt_extra: Vec::new(),
                 fibt_extra: Vec::new(),
+                pending_chunk_free: Vec::new(),
                 dirty: true,
             },
         );

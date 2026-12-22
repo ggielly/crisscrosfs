@@ -66,6 +66,10 @@ split batch stages its own superblock counters and is independently durable.
   linking transaction commits those blocks are still free, so a crash can
   only leave inode bytes in free space. This also keeps a whole chunk out of
   the 32 KiB log record.
+- Freeing the last inode of a chunk removes its INOBT/FINOBT record,
+  decrements AGI and superblock counters by the chunk's physical inode count,
+  and queues the chunk blocks for release to the allocator. Sparse chunks
+  release only the blocks that still contain a physical inode.
 - Chunk creation grows the INOBT/FINOBT with extra blocks from the same AG
   when the new record no longer fits in a leaf; the AGI tree level and block
   counts are updated in the same transaction. When a tree shrinks, surplus

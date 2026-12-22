@@ -55,6 +55,7 @@ fs-abstraction → xfs-rs → xfs-vfs → fs-winfsp-glue
 - [x] New 64-inode chunk creation: aligned block allocation, inode-image initialization, INOBT/FINOBT insertion, and AGI/superblock counting
 - [x] INOBT/FINOBT growth through `plan_short_btree` extra blocks, with AGI tree levels/block counts updated
 - [x] Surplus INOBT/FINOBT blocks returned to free space when the tree shrinks
+- [x] Fully free inode chunks removed from INOBT/FINOBT, with AGI/superblock counters decremented and the chunk blocks returned to free space
 - [x] Sparse inode B+tree records
 - [x] Single-leaf REFCOUNBT validation and shared/CoW overwrite/free rejection
 - [x] Local/extent/B+tree file writes and BMBT rebuild

@@ -13,7 +13,7 @@ CrissCrossFS is an experimental XFS filesystem driver for Windows, written in Ru
 - Transactional image-file writes with XFS log-v2 buffer/inode records, dirty bitmaps, tail advancement, group commit, and recovery
 - Per-inode locking and bounded delayed allocation with explicit flush-on-close/sync
 - POSIX access-ACL to Windows DACL mapping (read-only ACL mutation)
-- BNO/CNT and INOBT/FINOBT allocation, including new inode-chunk creation
+- BNO/CNT and INOBT/FINOBT allocation, including inode-chunk creation and removal
 - Local/extent/B+tree file writes, sparse holes, truncate, and timestamps
 - File/directory/symlink creation, hard links, unlink, rename and exchange
 - Shortform, block, single-leaf, and bounded single-level node directories
