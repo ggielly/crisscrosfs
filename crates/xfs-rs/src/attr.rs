@@ -510,6 +510,260 @@ pub fn serialize_local_attrs(attrs: &[LocalAttr]) -> FsResult<Vec<u8>> {
     Ok(out)
 }
 
+/// One attribute stored in a leaf attribute block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeafAttr {
+    pub name: Vec<u8>,
+    pub flags: u8,
+    /// Inline value for `XFS_ATTR_LOCAL` entries.
+    pub value: Option<Vec<u8>>,
+    /// Starting attribute logical block for a remote value.
+    pub value_block: u32,
+    /// Value length (inline or remote).
+    pub value_len: u32,
+}
+
+/// Parse every entry of one attribute leaf block.
+pub fn parse_leaf_attrs(raw: &[u8], is_v5: bool) -> FsResult<Vec<LeafAttr>> {
+    let header_size = if is_v5 {
+        ATTR_LEAF_HEADER_SIZE_V5
+    } else {
+        ATTR_LEAF_HEADER_SIZE_V4
+    };
+    if raw.len() < header_size {
+        return Err(FsError::BufferTooSmall);
+    }
+    let expected_magic = if is_v5 {
+        XFS_ATTR3_LEAF_MAGIC
+    } else {
+        XFS_ATTR_LEAF_MAGIC
+    };
+    if raw.read_be_u16(8)? != expected_magic {
+        return Err(FsError::InvalidMagic);
+    }
+    if is_v5 {
+        let crc = raw.read_le_u32(DA3_INFO_CRC_OFFSET)?;
+        crc::verify_crc32c_field(raw, DA3_INFO_CRC_OFFSET, crc, true)?;
+    }
+    let count_offset = if is_v5 { 56 } else { 12 };
+    let count = usize::from(raw.read_be_u16(count_offset)?);
+    let used_bytes = usize::from(raw.read_be_u16(count_offset + 2)?);
+    let first_used = usize::from(raw.read_be_u16(count_offset + 4)?);
+    let entries_end = header_size
+        .checked_add(count * ATTR_LEAF_ENTRY_SIZE)
+        .ok_or(FsError::ArithmeticOverflow)?;
+    if first_used > raw.len() || entries_end > first_used {
+        return Err(FsError::Corrupted);
+    }
+
+    let mut attrs = Vec::with_capacity(count);
+    let mut total = 0usize;
+    let mut previous_hash = None;
+    for index in 0..count {
+        let entry_offset = header_size + index * ATTR_LEAF_ENTRY_SIZE;
+        let hash = raw.read_be_u32(entry_offset)?;
+        if previous_hash.is_some_and(|previous| hash < previous) {
+            return Err(FsError::Corrupted);
+        }
+        previous_hash = Some(hash);
+        let name_index = usize::from(raw.read_be_u16(entry_offset + 4)?);
+        let flags = raw[entry_offset + 6];
+        let namelen = usize::from(raw[entry_offset + 7]);
+        validate_attr_flags(flags)?;
+        if name_index < first_used || name_index >= raw.len() || name_index % ATTR_NAME_ALIGN != 0 {
+            return Err(FsError::Corrupted);
+        }
+        if flags & XFS_ATTR_LOCAL != 0 {
+            if name_index + 3 > raw.len() {
+                return Err(FsError::BufferTooSmall);
+            }
+            let value_len = usize::from(raw.read_be_u16(name_index)?);
+            let stored_name_len = usize::from(raw[name_index + 2]);
+            if stored_name_len == 0 || stored_name_len != namelen {
+                return Err(FsError::Corrupted);
+            }
+            let name_start = name_index + 3;
+            let name_end = name_start
+                .checked_add(stored_name_len)
+                .ok_or(FsError::ArithmeticOverflow)?;
+            let value_end = name_end
+                .checked_add(value_len)
+                .ok_or(FsError::ArithmeticOverflow)?;
+            let size = round_up(3 + stored_name_len + value_len, ATTR_NAME_ALIGN)?;
+            if value_end > raw.len() || name_index + size > raw.len() {
+                return Err(FsError::Corrupted);
+            }
+            total = total.checked_add(size).ok_or(FsError::ArithmeticOverflow)?;
+            attrs.push(LeafAttr {
+                name: raw[name_start..name_end].to_vec(),
+                flags,
+                value: Some(raw[name_end..value_end].to_vec()),
+                value_block: 0,
+                value_len: u32::try_from(value_len).map_err(|_| FsError::FileTooLarge)?,
+            });
+        } else {
+            if name_index + 9 > raw.len() {
+                return Err(FsError::BufferTooSmall);
+            }
+            let value_block = raw.read_be_u32(name_index)?;
+            let value_len = raw.read_be_u32(name_index + 4)?;
+            let stored_name_len = usize::from(raw[name_index + 8]);
+            if stored_name_len == 0
+                || stored_name_len != namelen
+                || value_len == 0
+                || value_block == 0
+            {
+                return Err(FsError::Corrupted);
+            }
+            let name_start = name_index + 9;
+            let name_end = name_start
+                .checked_add(stored_name_len)
+                .ok_or(FsError::ArithmeticOverflow)?;
+            let size = round_up(11 + stored_name_len, ATTR_NAME_ALIGN)?;
+            if name_end > raw.len() || name_index + size > raw.len() {
+                return Err(FsError::Corrupted);
+            }
+            total = total.checked_add(size).ok_or(FsError::ArithmeticOverflow)?;
+            attrs.push(LeafAttr {
+                name: raw[name_start..name_end].to_vec(),
+                flags,
+                value: None,
+                value_block,
+                value_len,
+            });
+        }
+    }
+    if total != used_bytes {
+        return Err(FsError::Corrupted);
+    }
+    Ok(attrs)
+}
+
+/// Serialize entries into one attribute leaf block.
+#[allow(clippy::too_many_arguments)]
+pub fn serialize_leaf_attrs(
+    attrs: &[LeafAttr],
+    block_size: usize,
+    is_v5: bool,
+    disk_address: u64,
+    owner: u64,
+    uuid: [u8; 16],
+    lsn: u64,
+) -> FsResult<Vec<u8>> {
+    let header_size = if is_v5 {
+        ATTR_LEAF_HEADER_SIZE_V5
+    } else {
+        ATTR_LEAF_HEADER_SIZE_V4
+    };
+    if block_size < header_size || block_size > u16::MAX as usize {
+        return Err(FsError::InvalidArgument);
+    }
+    let mut sorted: Vec<(u32, &LeafAttr)> = attrs
+        .iter()
+        .map(|attr| (crate::directory::dir2_hash(&attr.name), attr))
+        .collect();
+    sorted.sort_by(|left, right| {
+        (left.0, left.1.name.as_slice()).cmp(&(right.0, right.1.name.as_slice()))
+    });
+
+    let mut raw = vec![0u8; block_size];
+    let mut name_cursor = block_size;
+    let mut entries = Vec::with_capacity(sorted.len());
+    for (hash, attr) in &sorted {
+        validate_attr_flags(attr.flags)?;
+        if attr.name.is_empty() || attr.name.contains(&0) {
+            return Err(FsError::InvalidArgument);
+        }
+        let size = if attr.flags & XFS_ATTR_LOCAL != 0 {
+            let value = attr.value.as_deref().ok_or(FsError::InvalidArgument)?;
+            round_up(3 + attr.name.len() + value.len(), ATTR_NAME_ALIGN)?
+        } else {
+            round_up(11 + attr.name.len(), ATTR_NAME_ALIGN)?
+        };
+        name_cursor = name_cursor.checked_sub(size).ok_or(FsError::NoSpace)?;
+        let namelen = u8::try_from(attr.name.len()).map_err(|_| FsError::InvalidArgument)?;
+        if attr.flags & XFS_ATTR_LOCAL != 0 {
+            let value = attr.value.as_deref().ok_or(FsError::InvalidArgument)?;
+            let value_len = u16::try_from(value.len()).map_err(|_| FsError::NoSpace)?;
+            raw[name_cursor..name_cursor + 2].copy_from_slice(&value_len.to_be_bytes());
+            raw[name_cursor + 2] = namelen;
+            raw[name_cursor + 3..name_cursor + 3 + attr.name.len()].copy_from_slice(&attr.name);
+            let value_start = name_cursor + 3 + attr.name.len();
+            raw[value_start..value_start + value.len()].copy_from_slice(value);
+        } else {
+            raw[name_cursor..name_cursor + 4].copy_from_slice(&attr.value_block.to_be_bytes());
+            raw[name_cursor + 4..name_cursor + 8].copy_from_slice(&attr.value_len.to_be_bytes());
+            raw[name_cursor + 8] = namelen;
+            raw[name_cursor + 9..name_cursor + 9 + attr.name.len()].copy_from_slice(&attr.name);
+        }
+        entries.push((*hash, name_cursor, attr.flags, namelen));
+    }
+    let entries_end = header_size
+        .checked_add(entries.len() * ATTR_LEAF_ENTRY_SIZE)
+        .ok_or(FsError::ArithmeticOverflow)?;
+    if entries_end > name_cursor {
+        return Err(FsError::NoSpace);
+    }
+    for (index, (hash, name_index, flags, namelen)) in entries.iter().enumerate() {
+        let offset = header_size + index * ATTR_LEAF_ENTRY_SIZE;
+        raw[offset..offset + 4].copy_from_slice(&hash.to_be_bytes());
+        raw[offset + 4..offset + 6].copy_from_slice(
+            &u16::try_from(*name_index)
+                .map_err(|_| FsError::NoSpace)?
+                .to_be_bytes(),
+        );
+        raw[offset + 6] = *flags;
+        raw[offset + 7] = *namelen;
+    }
+
+    let count_offset = if is_v5 { 56 } else { 12 };
+    raw[8..10].copy_from_slice(
+        &(if is_v5 {
+            XFS_ATTR3_LEAF_MAGIC
+        } else {
+            XFS_ATTR_LEAF_MAGIC
+        })
+        .to_be_bytes(),
+    );
+    if is_v5 {
+        raw[16..24].copy_from_slice(&disk_address.to_be_bytes());
+        raw[24..32].copy_from_slice(&lsn.to_be_bytes());
+        raw[32..48].copy_from_slice(&uuid);
+        raw[48..56].copy_from_slice(&owner.to_be_bytes());
+    }
+    raw[count_offset..count_offset + 2].copy_from_slice(
+        &u16::try_from(entries.len())
+            .map_err(|_| FsError::NoSpace)?
+            .to_be_bytes(),
+    );
+    raw[count_offset + 2..count_offset + 4].copy_from_slice(
+        &u16::try_from(block_size - name_cursor)
+            .map_err(|_| FsError::NoSpace)?
+            .to_be_bytes(),
+    );
+    raw[count_offset + 4..count_offset + 6].copy_from_slice(
+        &u16::try_from(name_cursor)
+            .map_err(|_| FsError::NoSpace)?
+            .to_be_bytes(),
+    );
+    let freemap_offset = count_offset + 8;
+    raw[freemap_offset..freemap_offset + 2].copy_from_slice(
+        &u16::try_from(entries_end)
+            .map_err(|_| FsError::NoSpace)?
+            .to_be_bytes(),
+    );
+    raw[freemap_offset + 2..freemap_offset + 4].copy_from_slice(
+        &u16::try_from(name_cursor - entries_end)
+            .map_err(|_| FsError::NoSpace)?
+            .to_be_bytes(),
+    );
+    if is_v5 {
+        crate::crc::recalculate_crc_le(&mut raw, DA3_INFO_CRC_OFFSET)
+            .ok_or(FsError::BufferTooSmall)?;
+    }
+    Ok(raw)
+}
+
 enum AttrExtentMap {
     Inline(Vec<Extent>),
     Btree(BmbtRoot),
@@ -1553,5 +1807,52 @@ mod tests {
             flags: 0,
         }])
         .is_err());
+    }
+
+    #[test]
+    fn leaf_attrs_round_trip_local_and_remote() {
+        let attrs = vec![
+            LeafAttr {
+                name: b"user.local".to_vec(),
+                flags: XFS_ATTR_LOCAL,
+                value: Some(b"hello".to_vec()),
+                value_block: 0,
+                value_len: 5,
+            },
+            LeafAttr {
+                name: b"user.remote".to_vec(),
+                flags: 0,
+                value: None,
+                value_block: 42,
+                value_len: 9_000,
+            },
+        ];
+        for is_v5 in [false, true] {
+            let raw = serialize_leaf_attrs(&attrs, 512, is_v5, 8, 128, [0xA5; 16], 7).unwrap();
+            let parsed = parse_leaf_attrs(&raw, is_v5).unwrap();
+            assert_eq!(parsed.len(), attrs.len());
+            for expected in &attrs {
+                let found = parsed
+                    .iter()
+                    .find(|attr| attr.name == expected.name)
+                    .unwrap();
+                assert_eq!(found, expected);
+            }
+            if is_v5 {
+                let mut corrupted = raw;
+                corrupted[100] ^= 1;
+                assert!(parse_leaf_attrs(&corrupted, is_v5).is_err());
+            }
+        }
+
+        // The entries cannot exceed the block.
+        let oversized = vec![LeafAttr {
+            name: b"user.big".to_vec(),
+            flags: XFS_ATTR_LOCAL,
+            value: Some(vec![0; 480]),
+            value_block: 0,
+            value_len: 480,
+        }];
+        assert!(serialize_leaf_attrs(&oversized, 512, true, 8, 128, [0; 16], 0).is_err());
     }
 }
