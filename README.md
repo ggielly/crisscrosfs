@@ -13,6 +13,7 @@ CrissCrossFS is an experimental XFS filesystem driver for Windows, written in Ru
 - Transactional image-file writes with XFS log-v2 buffer/inode records, dirty bitmaps, tail advancement, group commit, and recovery
 - Per-inode locking and bounded delayed allocation with explicit flush-on-close/sync
 - POSIX access-ACL to Windows DACL mapping (read-only ACL mutation)
+- Local `user.*` extended attributes: list, get, set/replace and remove through the VFS
 - BNO/CNT and INOBT/FINOBT allocation, including inode-chunk creation and removal
 - Local/extent/B+tree file writes, sparse holes, truncate, and timestamps
 - File/directory/symlink creation, hard links, unlink, rename and exchange
@@ -88,7 +89,7 @@ The writer fails closed rather than silently producing incomplete metadata:
 - WinFsp read/write/readdir callbacks return asynchronously, but the VFS interface itself remains synchronous and executes on a bounded worker pool. Disk completion uses IOCP; IoRing and fully async VFS traits are not implemented.
 - Pending async read/write callbacks use owned buffers for request-lifetime safety, so they add one copy compared with the synchronous fast path.
 - Dirty data is capped at 4 MiB per file and 16 MiB globally. A file with pending data flushes it when it hits its cap; under heavy parallel writes, a write can still fail with out-of-memory while other files hold the global budget, and succeeds once those writes are flushed (`flush_file`, `sync`, or unmount).
-- Extended-attribute mutation is not implemented, but existing attribute-fork bytes are preserved when inodes are rewritten; unlinking an inode with attribute extents is rejected rather than leaking those blocks. A data-fork rebuild recomputes `di_nblocks` from data and BMBT blocks only, so remote attribute-fork blocks are not included.
+- Extended-attribute mutation only supports `user.*` xattrs in the local (shortform) attribute fork, with values up to 255 bytes; leaf/remote attribute forks are rejected. Existing attribute-fork bytes are preserved when inodes are rewritten, and unlinking an inode with attribute extents is rejected rather than leaking those blocks. A data-fork rebuild recomputes `di_nblocks` from data and BMBT blocks only, so remote attribute-fork blocks are not included.
 - Log replay applies regular buffer items only. XFS inode-buffer (`XFS_BLF_INODE_BUF`) next-unlinked handling, the cancel table, and per-item on-disk LSN comparison are not implemented; a valid log that needs them may be rejected instead of replayed. Recovery spans a log wrap: records from the older cycle are replayed from the recorded tail up to the head.
 - Several v5 metadata writers still stamp LSN 0 (BMBT, BNO/CNT, IBT/FIBT); crash ordering relies on the log record, not on the metadata LSN.
 - WinFsp `create` ignores the caller's security descriptor (ACL mutation is not supported); new files and directories use 0644/0755.

@@ -164,6 +164,28 @@ pub trait VfsFileSystem: Send + Sync {
         self.stat(ino).map(|info| info.posix_acl)
     }
 
+    /// List extended attribute names stored for an inode.
+    ///
+    /// Backends that cannot mutate attributes still implement this as a read.
+    fn list_xattr(&self, _ino: u64) -> FsResult<Vec<String>> {
+        Err(FsError::NotSupported)
+    }
+
+    /// Read one extended attribute value.
+    fn get_xattr(&self, _ino: u64, _name: &str) -> FsResult<Vec<u8>> {
+        Err(FsError::NotSupported)
+    }
+
+    /// Set (create or replace) one extended attribute.
+    fn set_xattr(&self, _ino: u64, _name: &str, _value: &[u8]) -> FsResult<()> {
+        Err(FsError::NotSupported)
+    }
+
+    /// Remove one extended attribute.
+    fn remove_xattr(&self, _ino: u64, _name: &str) -> FsResult<()> {
+        Err(FsError::NotSupported)
+    }
+
     /// Returns metadata for several inodes while preserving input order.
     ///
     /// Backends may batch inode-buffer reads. Errors are per item so callers

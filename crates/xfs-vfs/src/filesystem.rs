@@ -884,6 +884,41 @@ impl XfsVfs {
     /// Attach validated ACL xattrs to file metadata. The caller holds the
     /// inode read/write lock, so the cached inode cluster cannot change beneath
     /// this read. Any malformed ACL is returned as an error.
+    /// Read one complete raw inode image from the device.
+    fn raw_inode_bytes(&self, ino: u64) -> FsResult<Vec<u8>> {
+        let inode_offset = self.calculate_inode_offset(ino)?;
+        let inode_size = self.superblock.inode_size as usize;
+        let mut raw = Vec::new();
+        raw.try_reserve_exact(inode_size)
+            .map_err(|_| FsError::OutOfMemory)?;
+        raw.resize(inode_size, 0);
+        read_exact_at(
+            self.device.as_ref(),
+            inode_offset,
+            &mut raw,
+            self.filesystem_size,
+        )?;
+        Ok(raw)
+    }
+
+    fn local_attrs(&self, ino: u64) -> FsResult<Vec<xfs_rs::attr::LocalAttr>> {
+        let lock = self.inode_lock(ino)?;
+        let _guard = lock.read();
+        let inode = self.read_inode_internal(ino)?;
+        if inode.core.forkoff == 0 {
+            return Ok(Vec::new());
+        }
+        if inode.core.aformat != xfs_rs::InodeFormat::Local.to_u8() {
+            return Err(FsError::NotSupported);
+        }
+        let raw = self.raw_inode_bytes(ino)?;
+        let fork = inode
+            .core
+            .attr_fork_bytes(&raw, self.superblock.inode_size as usize)?
+            .ok_or(FsError::Corrupted)?;
+        xfs_rs::attr::parse_local_attrs(fork)
+    }
+
     fn attach_posix_acl(&self, ino: u64, inode: &Inode, info: &mut VfsFileInfo) -> FsResult<()> {
         if inode.core.forkoff == 0 {
             // No attribute fork: there are no fork bytes to read, so the
@@ -891,36 +926,10 @@ impl XfsVfs {
             // invalid format is rejected by the attribute parser.
             return Ok(());
         }
-        let inode_offset = self.calculate_inode_offset(ino)?;
         let block_size =
             usize::try_from(self.superblock.block_size).map_err(|_| FsError::ArithmeticOverflow)?;
         let inode_size = self.superblock.inode_size as usize;
-        let inode_block = inode_offset / u64::from(self.superblock.block_size);
-        let offset_in_block = usize::try_from(inode_offset % u64::from(self.superblock.block_size))
-            .map_err(|_| FsError::ArithmeticOverflow)?;
-        let end = offset_in_block
-            .checked_add(inode_size)
-            .ok_or(FsError::ArithmeticOverflow)?;
-        let cluster = self.cache.inode_cluster_cache.get(&inode_block);
-        let owned;
-        let raw = if let Some(cluster) = cluster.as_ref() {
-            cluster
-                .get(offset_in_block..end)
-                .ok_or(FsError::Corrupted)?
-        } else {
-            let mut raw = Vec::new();
-            raw.try_reserve_exact(inode_size)
-                .map_err(|_| FsError::OutOfMemory)?;
-            raw.resize(inode_size, 0);
-            read_exact_at(
-                self.device.as_ref(),
-                inode_offset,
-                &mut raw,
-                self.filesystem_size,
-            )?;
-            owned = Some(raw);
-            owned.as_deref().expect("just inserted")
-        };
+        let raw = self.raw_inode_bytes(ino)?;
 
         let reader = XfsBtreeReader(self);
         let options = xfs_rs::attr::AttrForkOptions {
@@ -933,14 +942,14 @@ impl XfsVfs {
         };
         let access = xfs_rs::attr::read_posix_acl(
             inode,
-            raw,
+            &raw,
             inode_size,
             xfs_rs::attr::PosixAclKind::Access,
             &options,
         )?;
         let default = xfs_rs::attr::read_posix_acl(
             inode,
-            raw,
+            &raw,
             inode_size,
             xfs_rs::attr::PosixAclKind::Default,
             &options,
@@ -1477,6 +1486,40 @@ impl VfsFileSystem for XfsVfs {
             Some(self.superblock.metadata_uuid()),
             self,
         )
+    }
+
+    fn list_xattr(&self, ino: u64) -> FsResult<Vec<String>> {
+        self.local_attrs(ino)?
+            .into_iter()
+            .map(|attr| {
+                let prefix = if attr.flags & xfs_rs::attr::XFS_ATTR_ROOT != 0 {
+                    "system."
+                } else if attr.flags & xfs_rs::attr::XFS_ATTR_SECURE != 0 {
+                    "security."
+                } else {
+                    "user."
+                };
+                let name = String::from_utf8(attr.name).map_err(|_| FsError::Corrupted)?;
+                Ok(format!("{prefix}{name}"))
+            })
+            .collect()
+    }
+
+    fn get_xattr(&self, ino: u64, name: &str) -> FsResult<Vec<u8>> {
+        let suffix = name.strip_prefix("user.").ok_or(FsError::NotSupported)?;
+        self.local_attrs(ino)?
+            .into_iter()
+            .find(|attr| attr.flags == 0 && attr.name == suffix.as_bytes())
+            .map(|attr| attr.value)
+            .ok_or(FsError::NotFound)
+    }
+
+    fn set_xattr(&self, ino: u64, name: &str, value: &[u8]) -> FsResult<()> {
+        self.mutate_with_writer(&[ino], |writer| writer.set_xattr(ino, name, value))
+    }
+
+    fn remove_xattr(&self, ino: u64, name: &str) -> FsResult<()> {
+        self.mutate_with_writer(&[ino], |writer| writer.remove_xattr(ino, name))
     }
 
     // Writable mutations are serialized and journaled. Unsupported metadata

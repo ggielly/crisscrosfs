@@ -1,6 +1,6 @@
 # CrissCrossFS Implementation Roadmap
 
-> **Version**: 6.8
+> **Version**: 6.9
 > **Last Updated**: 2026-12-22
 > **Overall Status**: 🚧 Experimental read/write image support
 
@@ -71,6 +71,7 @@ fs-abstraction → xfs-rs → xfs-vfs → fs-winfsp-glue
 - [x] Block → single-leaf conversion
 - [x] Multi-level LEAFN/DA-node directory rebuilding with multiple free-index blocks
 - [x] Attribute-fork preservation during inode serialization
+- [x] Local attribute-fork mutation: `user.*` xattr set/replace/remove with forkoff, aformat and CRC updates
 - [x] Disposable real-image write regression and clean read-only reopen on the bundled reflink fixture
 - [x] Writable mounts of reflink images: REFCOUNBT preserved at any depth and shared/CoW extents refused
 - [x] RMAP owner/offset tracking for allocated/freed extents, fixed-point tree rebuild and AGF root/level/block counters (synthetic tests only)
@@ -86,7 +87,7 @@ The writer fails closed for these cases:
 - New chunks are unavailable on allocation groups whose free space cannot satisfy the chunk alignment.
 - Realtime or quota-enabled filesystems.
 - REFCOUNBT mutation, including shared-refcount and CoW staging extents.
-- Extended-attribute mutation.
+- Extended-attribute mutation outside the local fork (leaf/remote values), and namespaces other than `user.*`.
 - Physical-device writes and service auto-mount writes.
 
 ### Validation status
@@ -131,7 +132,7 @@ The writer fails closed for these cases:
 2. Validate RMAP updates against a real RMAPBT image (`mkfs.xfs -m rmapbt=1` on Linux).
 3. Add refcount-record mutation and CoW staging only with a complete reflink transaction model.
 4. Add crash-injection coverage for recovery across a log wrap.
-5. Add attribute-fork mutation only with complete local/remote attribute codecs.
+5. Add leaf/remote attribute-fork mutation with complete local/remote attribute codecs.
 
 ### Priority 3: hardening and performance
 

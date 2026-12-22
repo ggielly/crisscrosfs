@@ -655,6 +655,58 @@ fn invalid_utf8_names_round_trip_through_the_presentation_encoding() {
 }
 
 #[test]
+fn local_xattrs_can_be_set_replaced_and_removed() {
+    let Some(fixture) = fixture_path() else {
+        return;
+    };
+    let temp = tempfile::NamedTempFile::new().unwrap();
+    std::fs::copy(fixture, temp.path()).unwrap();
+    let Some(fs) = open_writable_fixture(temp.path()) else {
+        return;
+    };
+    let root = fs.root_inode();
+    let hello = resolve(&fs, "/hello.txt");
+    let existing = fs.list_xattr(hello).unwrap();
+    assert!(
+        existing.iter().any(|name| name == "user.test"),
+        "fixture hello.txt should carry user.test: {existing:?}"
+    );
+
+    fs.set_xattr(hello, "user.rust", b"first").unwrap();
+    assert_eq!(fs.get_xattr(hello, "user.rust").unwrap(), b"first");
+    assert!(raw_inode(temp.path(), hello).unwrap().1.core.forkoff > 0);
+    fs.set_xattr(hello, "user.rust", b"second").unwrap();
+    assert_eq!(fs.get_xattr(hello, "user.rust").unwrap(), b"second");
+
+    // A fresh file gets an attribute fork on the first set and loses it when
+    // the last attribute is removed.
+    let created = fs.create_file(root, "xattr.txt", 0o644).unwrap();
+    assert_eq!(
+        raw_inode(temp.path(), created.ino).unwrap().1.core.forkoff,
+        0
+    );
+    fs.set_xattr(created.ino, "user.only", b"value").unwrap();
+    assert!(raw_inode(temp.path(), created.ino).unwrap().1.core.forkoff > 0);
+    fs.remove_xattr(created.ino, "user.only").unwrap();
+    assert_eq!(
+        raw_inode(temp.path(), created.ino).unwrap().1.core.forkoff,
+        0
+    );
+    assert!(matches!(
+        fs.get_xattr(created.ino, "user.only"),
+        Err(FsError::NotFound)
+    ));
+
+    fs.remove_xattr(hello, "user.rust").unwrap();
+    assert_eq!(fs.list_xattr(hello).unwrap(), existing);
+    fs.shutdown().unwrap();
+    drop(fs);
+
+    let reopened = XfsVfs::read_only(Arc::new(FileDevice::open(temp.path()).unwrap())).unwrap();
+    assert_eq!(reopened.list_xattr(hello).unwrap(), existing);
+}
+
+#[test]
 fn unpinning_the_last_handle_reclaims_an_unlinked_inode() {
     let Some(fixture) = fixture_path() else {
         return;

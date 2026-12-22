@@ -788,6 +788,128 @@ impl WriteContext<'_> {
         self.commit_inode(ino, location, inode)
     }
 
+    /// Set or replace a user extended attribute in the local attribute fork.
+    pub fn set_xattr(&mut self, ino: u64, name: &str, value: &[u8]) -> FsResult<()> {
+        self.mutate_xattr(ino, name, Some(value))
+    }
+
+    /// Remove a user extended attribute from the local attribute fork.
+    pub fn remove_xattr(&mut self, ino: u64, name: &str) -> FsResult<()> {
+        self.mutate_xattr(ino, name, None)
+    }
+
+    fn mutate_xattr(&mut self, ino: u64, name: &str, value: Option<&[u8]>) -> FsResult<()> {
+        // XFS stores the user-namespace suffix and encodes the namespace in
+        // the entry flags; the VFS presents "user.<suffix>".
+        let storage_name = name.strip_prefix("user.").ok_or(FsError::NotSupported)?;
+        if storage_name.is_empty() || storage_name.len() > 255 || storage_name.contains('\0') {
+            return Err(FsError::InvalidArgument);
+        }
+        let storage_name = storage_name.as_bytes();
+        if value.is_some_and(|value| value.len() > u8::MAX as usize) {
+            // Shortform entries store the value length in one byte.
+            return Err(FsError::NotSupported);
+        }
+        let location = self.inode_location(ino)?;
+        let inode_size = location.inode_size;
+        let mut inode = self.read_inode(ino, location)?;
+        let raw_block =
+            self.read_block(location.block_offset / u64::from(self.superblock.block_size))?;
+        let inode_end = location
+            .offset_in_block
+            .checked_add(inode_size)
+            .ok_or(FsError::ArithmeticOverflow)?;
+        let raw_inode = raw_block
+            .get(location.offset_in_block..inode_end)
+            .ok_or(FsError::Corrupted)?;
+        let fork = inode.core.attr_fork_bytes(raw_inode, inode_size)?;
+        let mut attrs = match fork {
+            None => Vec::new(),
+            Some(fork) => {
+                if inode.core.aformat != xfs_rs::InodeFormat::Local.to_u8() {
+                    return Err(FsError::NotSupported);
+                }
+                xfs_rs::attr::parse_local_attrs(fork)?
+            }
+        };
+        match value {
+            Some(value) => {
+                let entry = xfs_rs::attr::LocalAttr {
+                    name: storage_name.to_vec(),
+                    value: value.to_vec(),
+                    flags: 0,
+                };
+                if let Some(existing) = attrs.iter_mut().find(|attr| attr.name == entry.name) {
+                    *existing = entry;
+                } else {
+                    attrs.push(entry);
+                }
+            }
+            None => {
+                let before = attrs.len();
+                attrs.retain(|attr| attr.name != storage_name);
+                if attrs.len() == before {
+                    return Err(FsError::NotFound);
+                }
+            }
+        }
+        let attr_bytes = xfs_rs::attr::serialize_local_attrs(&attrs)?;
+        let core_size = inode.core.data_fork_offset();
+        // `forkoff * 8` is the data-fork size, so forkoff has a lower bound
+        // from the data fork and an upper bound from the attribute bytes.
+        let forkoff = if attrs.is_empty() {
+            0u8
+        } else {
+            let minimum = Self::data_fork_required_len(&inode)?.div_ceil(8).max(1);
+            let forkoff = u8::try_from(minimum).map_err(|_| FsError::NoSpace)?;
+            let attr_capacity = inode_size
+                .checked_sub(core_size)
+                .and_then(|value| value.checked_sub(usize::from(forkoff) * 8))
+                .ok_or(FsError::NoSpace)?;
+            if attr_capacity < attr_bytes.len() {
+                return Err(FsError::NoSpace);
+            }
+            forkoff
+        };
+        inode.core.forkoff = forkoff;
+        inode.core.aformat = if attrs.is_empty() {
+            0
+        } else {
+            xfs_rs::InodeFormat::Local.to_u8()
+        };
+        inode.core.anextents = 0;
+        if inode.core.nrext64_anextents.is_some() {
+            inode.core.nrext64_anextents = Some(0);
+        }
+        touch_inode(
+            &mut inode.core,
+            self.superblock.has_bigtime(),
+            false,
+            false,
+            true,
+        )?;
+        let attr_image: &[u8] = if attrs.is_empty() { &[] } else { &attr_bytes };
+        let mut batch = WriteBatch::new();
+        self.stage_inode_with_attr(&mut batch, ino, location, &inode, Some(attr_image))?;
+        self.commit_batch(&mut batch)
+    }
+
+    fn data_fork_required_len(inode: &Inode) -> FsResult<usize> {
+        Ok(match &inode.data_fork {
+            DataFork::Empty => 0,
+            DataFork::Local(data) => data.len(),
+            DataFork::Extents(extents) => extents
+                .len()
+                .checked_mul(Extent::SIZE)
+                .ok_or(FsError::ArithmeticOverflow)?,
+            DataFork::Btree { data, .. } => data
+                .len()
+                .checked_add(4)
+                .ok_or(FsError::ArithmeticOverflow)?,
+            DataFork::Device { .. } => 4,
+        })
+    }
+
     /// Create a regular file, directory, or inline symbolic link.
     pub fn create_inode(
         &mut self,
@@ -838,6 +960,8 @@ impl WriteContext<'_> {
         if core.gen == 0 {
             core.gen = 1;
         }
+        // No attribute fork yet; di_aformat is only meaningful with forkoff.
+        core.aformat = 0;
         let data_fork = if is_dir {
             core.nlink = 2;
             let header = ShortformHeader {
@@ -2657,6 +2781,18 @@ impl WriteContext<'_> {
         location: InodeLocation,
         inode: &Inode,
     ) -> FsResult<()> {
+        self.stage_inode_with_attr(batch, ino, location, inode, None)
+    }
+
+    /// Stage an inode, optionally replacing its complete attribute fork.
+    fn stage_inode_with_attr(
+        &mut self,
+        batch: &mut WriteBatch,
+        ino: u64,
+        location: InodeLocation,
+        inode: &Inode,
+        attr_fork: Option<&[u8]>,
+    ) -> FsResult<()> {
         if inode.core.version >= 3 && inode.core.ino != ino {
             return Err(FsError::InvalidArgument);
         }
@@ -2680,12 +2816,33 @@ impl WriteContext<'_> {
             .offset_in_block
             .checked_add(prefix_len)
             .ok_or(FsError::ArithmeticOverflow)?;
-        block[location.offset_in_block..end].copy_from_slice(&serialized[..prefix_len]);
-        if inode.core.version == 3 {
-            let inode_end = location
-                .offset_in_block
-                .checked_add(location.inode_size)
+        let inode_end = location
+            .offset_in_block
+            .checked_add(location.inode_size)
+            .ok_or(FsError::ArithmeticOverflow)?;
+        if let Some(attr_fork) = attr_fork {
+            let slot = block
+                .get_mut(location.offset_in_block..inode_end)
+                .ok_or(FsError::Corrupted)?;
+            slot.copy_from_slice(&serialized);
+            let attr_offset = if inode.core.forkoff == 0 {
+                location.inode_size
+            } else {
+                inode
+                    .core
+                    .attr_fork_offset(location.inode_size)
+                    .ok_or(FsError::Corrupted)?
+            };
+            let attr_end = attr_offset
+                .checked_add(attr_fork.len())
                 .ok_or(FsError::ArithmeticOverflow)?;
+            slot.get_mut(attr_offset..attr_end)
+                .ok_or(FsError::NoSpace)?
+                .copy_from_slice(attr_fork);
+        } else {
+            block[location.offset_in_block..end].copy_from_slice(&serialized[..prefix_len]);
+        }
+        if inode.core.version == 3 {
             xfs_rs::crc::recalculate_crc_le(&mut block[location.offset_in_block..inode_end], 0x64)
                 .ok_or(FsError::BufferTooSmall)?;
         }

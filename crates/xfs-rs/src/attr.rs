@@ -28,8 +28,9 @@ const XFS_DA3_NODE_MAGIC: u16 = 0x3EBE;
 const XFS_ATTR3_RMT_MAGIC: u32 = 0x5841_524D; // "XARM"
 
 const XFS_ATTR_LOCAL: u8 = 0x01;
-const XFS_ATTR_ROOT: u8 = 0x02;
-const XFS_ATTR_SECURE: u8 = 0x04;
+/// Namespace flags of a shortform attribute entry.
+pub const XFS_ATTR_ROOT: u8 = 0x02;
+pub const XFS_ATTR_SECURE: u8 = 0x04;
 const XFS_ATTR_PARENT: u8 = 0x08;
 const XFS_ATTR_INCOMPLETE: u8 = 0x80;
 const XFS_ATTR_NAMESPACE_MASK: u8 = XFS_ATTR_ROOT | XFS_ATTR_SECURE | XFS_ATTR_PARENT;
@@ -407,6 +408,106 @@ fn read_shortform(fork: &[u8], kind: PosixAclKind) -> FsResult<Option<Arc<[u8]>>
         return Err(FsError::Corrupted);
     }
     Ok(found)
+}
+
+/// One shortform (local) attribute entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalAttr {
+    pub name: Vec<u8>,
+    pub value: Vec<u8>,
+    pub flags: u8,
+}
+
+/// Parse every entry of a local (shortform) attribute fork.
+pub fn parse_local_attrs(fork: &[u8]) -> FsResult<Vec<LocalAttr>> {
+    const HEADER_SIZE: usize = 4;
+    if fork.len() < HEADER_SIZE {
+        return Err(FsError::BufferTooSmall);
+    }
+    let total_size = usize::from(u16::from_be_bytes([fork[0], fork[1]]));
+    let count = usize::from(fork[2]);
+    if fork[3] != 0 || total_size < HEADER_SIZE || total_size > fork.len() {
+        return Err(FsError::Corrupted);
+    }
+    if count > (total_size - HEADER_SIZE) / 3 {
+        return Err(FsError::Corrupted);
+    }
+    let mut offset = HEADER_SIZE;
+    let mut attrs = Vec::with_capacity(count);
+    for _ in 0..count {
+        let fixed_end = offset.checked_add(3).ok_or(FsError::ArithmeticOverflow)?;
+        if fixed_end > total_size {
+            return Err(FsError::Corrupted);
+        }
+        let name_len = usize::from(fork[offset]);
+        let value_len = usize::from(fork[offset + 1]);
+        let flags = fork[offset + 2];
+        validate_attr_flags(flags)?;
+        if flags & (XFS_ATTR_LOCAL | XFS_ATTR_INCOMPLETE) != 0 || name_len == 0 {
+            return Err(FsError::Corrupted);
+        }
+        let name_end = fixed_end
+            .checked_add(name_len)
+            .ok_or(FsError::ArithmeticOverflow)?;
+        let entry_end = name_end
+            .checked_add(value_len)
+            .ok_or(FsError::ArithmeticOverflow)?;
+        if entry_end > total_size {
+            return Err(FsError::Corrupted);
+        }
+        let name = fork[fixed_end..name_end].to_vec();
+        if name.contains(&0) {
+            return Err(FsError::Corrupted);
+        }
+        attrs.push(LocalAttr {
+            name,
+            value: fork[name_end..entry_end].to_vec(),
+            flags,
+        });
+        offset = entry_end;
+    }
+    if offset != total_size {
+        return Err(FsError::Corrupted);
+    }
+    Ok(attrs)
+}
+
+/// Serialize entries into a local (shortform) attribute fork.
+pub fn serialize_local_attrs(attrs: &[LocalAttr]) -> FsResult<Vec<u8>> {
+    const HEADER_SIZE: usize = 4;
+    let mut total = HEADER_SIZE;
+    for attr in attrs {
+        validate_attr_flags(attr.flags)?;
+        if attr.name.is_empty()
+            || attr.name.len() > u8::MAX as usize
+            || attr.value.len() > u8::MAX as usize
+            || attr.name.contains(&0)
+            || attr.flags & (XFS_ATTR_LOCAL | XFS_ATTR_INCOMPLETE) != 0
+        {
+            return Err(FsError::InvalidArgument);
+        }
+        total = total
+            .checked_add(3 + attr.name.len() + attr.value.len())
+            .ok_or(FsError::ArithmeticOverflow)?;
+    }
+    if attrs.len() > u8::MAX as usize || total > u16::MAX as usize {
+        return Err(FsError::NoSpace);
+    }
+    let mut out = vec![0u8; total];
+    out[0..2].copy_from_slice(&(total as u16).to_be_bytes());
+    out[2] = attrs.len() as u8;
+    let mut offset = HEADER_SIZE;
+    for attr in attrs {
+        out[offset] = attr.name.len() as u8;
+        out[offset + 1] = attr.value.len() as u8;
+        out[offset + 2] = attr.flags;
+        let name_start = offset + 3;
+        let value_start = name_start + attr.name.len();
+        out[name_start..value_start].copy_from_slice(&attr.name);
+        out[value_start..value_start + attr.value.len()].copy_from_slice(&attr.value);
+        offset = value_start + attr.value.len();
+    }
+    Ok(out)
 }
 
 enum AttrExtentMap {
@@ -1420,5 +1521,37 @@ mod tests {
             ),
             Err(FsError::Corrupted)
         ));
+    }
+
+    #[test]
+    fn local_attrs_round_trip_and_reject_malformed_input() {
+        let attrs = vec![
+            LocalAttr {
+                name: b"user.one".to_vec(),
+                value: b"value".to_vec(),
+                flags: 0,
+            },
+            LocalAttr {
+                name: b"system.posix_acl_access".to_vec(),
+                value: vec![1, 2, 3],
+                flags: XFS_ATTR_ROOT,
+            },
+        ];
+        let raw = serialize_local_attrs(&attrs).unwrap();
+        assert_eq!(parse_local_attrs(&raw).unwrap(), attrs);
+
+        assert!(parse_local_attrs(&raw[..raw.len() - 1]).is_err());
+        let mut bad = raw.clone();
+        let bad_total = bad.len() as u16 + 1;
+        bad[0..2].copy_from_slice(&bad_total.to_be_bytes());
+        assert!(parse_local_attrs(&bad).is_err());
+
+        // A value longer than the shortform limit cannot be encoded.
+        assert!(serialize_local_attrs(&[LocalAttr {
+            name: b"user.x".to_vec(),
+            value: vec![0; 256],
+            flags: 0,
+        }])
+        .is_err());
     }
 }
