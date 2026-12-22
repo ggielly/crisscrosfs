@@ -207,10 +207,13 @@ impl Superblock {
         | XFS_SB_FEAT_INCOMPAT_BIGTIME;
     /// Read-only compatible features implemented by the writable VFS.
     ///
+    /// REFLINK is accepted because REFCOUNBT is parsed and preserved and every
+    /// shared or CoW-staged extent is refused before it is allocated or freed.
     /// INOBTCNT is deliberately not claimed here: although its counters are
     /// decoded, the writer does not implement every inode-tree shape change
     /// needed to maintain them safely.
-    pub const WRITABLE_RO_COMPAT_FEATURES: u32 = XFS_SB_FEAT_RO_COMPAT_FINOBT;
+    pub const WRITABLE_RO_COMPAT_FEATURES: u32 =
+        XFS_SB_FEAT_RO_COMPAT_FINOBT | XFS_SB_FEAT_RO_COMPAT_REFLINK;
 
     /// Parses a superblock from a byte buffer.
     ///
@@ -547,8 +550,9 @@ impl Superblock {
     /// structurally valid filesystem from one whose semantics they implement.
     /// Read-only mounts accept BIGTIME, NREXT64, REFLINK and RMAPBT; the latter
     /// two are transparent for ordinary data and directory reads. Writable
-    /// mounts accept BIGTIME but reject NREXT64, reflink, rmapbt, metadir,
-    /// exchange, parent, INOBTCNT, and every feature not explicitly listed.
+    /// mounts accept BIGTIME and REFLINK (shared extents are refused at
+    /// allocation time) but reject NREXT64, rmapbt, metadir, exchange, parent,
+    /// INOBTCNT, and every feature not explicitly listed.
     pub fn validate_feature_support(&self, read_only: bool) -> FsResult<()> {
         if !self.is_v5() {
             return Ok(());
@@ -1010,7 +1014,10 @@ mod tests {
             assert!(sb.validate_feature_support(true).is_ok());
             assert_eq!(
                 sb.validate_feature_support(false).is_ok(),
-                feature == XFS_SB_FEAT_RO_COMPAT_FINOBT
+                matches!(
+                    feature,
+                    XFS_SB_FEAT_RO_COMPAT_FINOBT | XFS_SB_FEAT_RO_COMPAT_REFLINK
+                )
             );
         }
 

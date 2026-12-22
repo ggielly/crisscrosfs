@@ -1,6 +1,6 @@
 # CrissCrossFS Implementation Roadmap
 
-> **Version**: 6.6
+> **Version**: 6.7
 > **Last Updated**: 2026-12-22
 > **Overall Status**: 🚧 Experimental read/write image support
 
@@ -71,7 +71,8 @@ fs-abstraction → xfs-rs → xfs-vfs → fs-winfsp-glue
 - [x] Block → single-leaf conversion
 - [x] Multi-level LEAFN/DA-node directory rebuilding with multiple free-index blocks
 - [x] Attribute-fork preservation during inode serialization
-- [x] Disposable real-image write regression and clean read-only reopen (the RMAPBT bit is cleared in the disposable copy so the suite runs on the bundled fixture)
+- [x] Disposable real-image write regression and clean read-only reopen on the bundled reflink fixture
+- [x] Writable mounts of reflink images: REFCOUNBT preserved at any depth and shared/CoW extents refused
 - [x] Writable reopen cross-checks AGI/INOBT/FINOBT counters and BNO/CNT free space
 - [x] Filesystem-full failure, inode-chunk growth, DA-node directory growth, and attribute-fork preservation regressions
 - [x] WinFsp policy permits writable regular image files only

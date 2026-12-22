@@ -125,95 +125,25 @@ fn fixture_path() -> Option<PathBuf> {
     fixture.is_file().then_some(fixture)
 }
 
-/// Open a disposable fixture for writing. Modern mkfs.xfs enables features
-/// such as RMAPBT that are safe for reads but deliberately unsupported by the
-/// experimental writer. RMAPBT is stripped from the disposable copy so the
-/// writable tests can run; the reverse-map blocks are simply leaked, which is
-/// harmless for a test image that is never repaired.
+/// Open a disposable fixture for writing.
 fn open_writable_fixture(path: &Path) -> Option<XfsVfs> {
     let device = Arc::new(FileDevice::open(path).unwrap());
     match XfsVfs::with_options(device, false) {
         Ok(fs) => Some(fs),
         Err(FsError::NotSupported) => {
-            match strip_rmapbt(path) {
-                Ok(true) => {}
-                Ok(false) => {
-                    eprintln!(
-                        "fixture uses XFS features the experimental writer refuses; skipping \
-                         writable test"
-                    );
-                    return None;
-                }
-                Err(error) => panic!("patch disposable fixture: {error}"),
-            }
-            let device = Arc::new(FileDevice::open(path).unwrap());
-            Some(
-                XfsVfs::with_options(device, false)
-                    .unwrap_or_else(|error| panic!("writable XFS mount: {error:?}")),
-            )
+            eprintln!(
+                "fixture uses XFS features the experimental writer refuses; skipping writable test"
+            );
+            None
         }
         Err(error) => panic!("writable XFS mount: {error:?}"),
     }
 }
 
-/// Clear the RMAPBT feature bit and every AGF reverse-map root.
-///
-/// The reverse-map B+tree blocks stay allocated (leaked) and are not in the
-/// free-space trees, so the allocator never hands them out. Returns whether
-/// the image used RMAPBT.
-fn strip_rmapbt(path: &Path) -> std::io::Result<bool> {
-    use xfs_rs::{
-        constants::XFS_SB_FEAT_RO_COMPAT_RMAPBT,
-        crc::recalculate_crc_le,
-        AgFreeHeader,
-        Superblock,
-    };
-
-    let crc_error = || std::io::Error::other("CRC recalculation failed");
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)?;
-    let mut sb_raw = vec![0u8; 512];
-    file.seek(SeekFrom::Start(0))?;
-    file.read_exact(&mut sb_raw)?;
-    let ro_compat = u32::from_be_bytes(sb_raw[0xD4..0xD8].try_into().unwrap());
-    if ro_compat & XFS_SB_FEAT_RO_COMPAT_RMAPBT == 0 {
-        return Ok(false);
-    }
-    let sb = Superblock::parse(&sb_raw)
-        .map_err(|error| std::io::Error::other(format!("parse superblock: {error:?}")))?;
-    sb_raw[0xD4..0xD8].copy_from_slice(&(ro_compat & !XFS_SB_FEAT_RO_COMPAT_RMAPBT).to_be_bytes());
-    recalculate_crc_le(&mut sb_raw, 0xE0).ok_or_else(crc_error)?;
-    file.seek(SeekFrom::Start(0))?;
-    file.write_all(&sb_raw)?;
-
-    let agf_offset = |ag: u32| {
-        ag as u64 * sb.ag_blocks as u64 * sb.block_size as u64 + u64::from(sb.sector_size)
-    };
-    for ag in 0..sb.ag_count {
-        let mut agf = vec![0u8; sb.sector_size as usize];
-        file.seek(SeekFrom::Start(agf_offset(ag)))?;
-        file.read_exact(&mut agf)?;
-        let root = u32::from_be_bytes(agf[0x18..0x1C].try_into().unwrap());
-        let level = u32::from_be_bytes(agf[0x24..0x28].try_into().unwrap());
-        let blocks = u32::from_be_bytes(agf[0x50..0x54].try_into().unwrap());
-        if root == 0 && level == 0 && blocks == 0 {
-            continue;
-        }
-        agf[0x18..0x1C].fill(0);
-        agf[0x24..0x28].fill(0);
-        agf[0x50..0x54].fill(0);
-        recalculate_crc_le(&mut agf, AgFreeHeader::CRC_OFFSET_V5).ok_or_else(crc_error)?;
-        file.seek(SeekFrom::Start(agf_offset(ag)))?;
-        file.write_all(&agf)?;
-    }
-    file.sync_all()?;
-    Ok(true)
-}
-
+/// The bundled fixture uses reflink/refcount. REFCOUNBT is parsed and
+/// preserved and shared extents are refused, so it mounts writable as-is.
 #[test]
-fn writable_mount_rejects_rmapbt_fixture() {
+fn bundled_reflink_fixture_mounts_writable() {
     let Some(fixture) = fixture_path() else {
         return;
     };
@@ -223,14 +153,15 @@ fn writable_mount_rejects_rmapbt_fixture() {
     let mut probe = [0u8; 512];
     read_device_exact(device.as_ref(), 0, &mut probe);
     let ro_compat = u32::from_be_bytes([probe[0xD4], probe[0xD5], probe[0xD6], probe[0xD7]]);
-    if ro_compat & xfs_rs::constants::XFS_SB_FEAT_RO_COMPAT_RMAPBT == 0 {
+    if ro_compat & xfs_rs::constants::XFS_SB_FEAT_RO_COMPAT_REFLINK == 0 {
         return;
     }
     assert!(XfsVfs::read_only(device.clone()).is_ok());
-    assert!(matches!(
-        XfsVfs::with_options(device, false),
-        Err(FsError::NotSupported)
-    ));
+    let fs = XfsVfs::with_options(device, false)
+        .expect("a reflink image with no shared extents must mount writable");
+    let root = fs.root_inode();
+    fs.create_file(root, "reflink-writable.txt", 0o644).unwrap();
+    fs.shutdown().unwrap();
 }
 
 fn resolve(fs: &XfsVfs, path: &str) -> u64 {

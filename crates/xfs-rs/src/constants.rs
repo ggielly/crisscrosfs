@@ -188,11 +188,11 @@ pub const XFS_SB_FEAT_INCOMPAT_ZONED: u32 = 1 << 9;
 /// Read-only compatible feature: Free inode B+tree.
 pub const XFS_SB_FEAT_RO_COMPAT_FINOBT: u32 = 1 << 0;
 
-/// Read-only compatible feature: Shared file extents (reflink).
-pub const XFS_SB_FEAT_RO_COMPAT_REFLINK: u32 = 1 << 1;
-
 /// Read-only compatible feature: Reverse mapping B+tree.
-pub const XFS_SB_FEAT_RO_COMPAT_RMAPBT: u32 = 1 << 2;
+pub const XFS_SB_FEAT_RO_COMPAT_RMAPBT: u32 = 1 << 1;
+
+/// Read-only compatible feature: Shared file extents (reflink).
+pub const XFS_SB_FEAT_RO_COMPAT_REFLINK: u32 = 1 << 2;
 
 /// Read-only compatible feature: Inode B+tree block counters.
 pub const XFS_SB_FEAT_RO_COMPAT_INOBTCNT: u32 = 1 << 3;

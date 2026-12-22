@@ -107,8 +107,8 @@ Get-ChildItem X:\
 Get-Content X:\hello.txt
 # Press Ctrl+C in the console to unmount.
 
-# Writable: use a disposable copy whose RMAPBT bit is cleared (the helper in
-# crates/xfs-vfs/tests/write_image.rs does this), then
+# Writable: use a disposable copy of the fixture (it is reflink-enabled, which
+# the writer accepts while refusing shared extents), then
 target\debug\crisscrossfs.exe mount --image writable.img --mount-point X: --rw
 Set-Content X:\winfsp-created.txt "created through WinFsp"
 # Kill the host to simulate a crash, then remount --rw; the file must reappear
@@ -122,11 +122,10 @@ Set-Content X:\winfsp-created.txt "created through WinFsp"
 - Proptests and fuzz targets feed malformed bytes to the superblock, inode,
   log-record and directory decoders; they must never panic.
 - `crates/xfs-vfs/tests/write_image.rs` runs against a disposable copy of a
-  real image. Because the bundled fixtures have RMAPBT, which the writer
-  refuses, the helper clears that feature bit and the reverse-map AGF roots in
-  the copy (the reverse-map blocks are leaked). This makes the image usable by
-  the writer for testing, not `xfs_repair`-clean. One test still checks that
-  the unmodified image is rejected.
+  real image. The bundled fixtures are reflink-enabled: the writer accepts
+  them, preserves REFCOUNBT at any depth, and refuses any extent that the
+  refcount tree tracks as shared or CoW-staged. RMAPBT images remain
+  read-only.
 - A real WinFsp mount on Windows has been exercised: read-only listing and
   reads, a writable mount where a file was created and read back, and a
   simulated crash (host killed) followed by a writable remount that replayed
