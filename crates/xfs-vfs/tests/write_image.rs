@@ -652,6 +652,34 @@ fn creating_files_past_the_free_inodes_allocates_a_new_chunk() {
 }
 
 #[test]
+fn windows_reserved_characters_round_trip_in_names() {
+    let Some(fixture) = fixture_path() else {
+        return;
+    };
+    let temp = tempfile::NamedTempFile::new().unwrap();
+    std::fs::copy(fixture, temp.path()).unwrap();
+    let Some(fs) = open_writable_fixture(temp.path()) else {
+        return;
+    };
+    let root = fs.root_inode();
+    let name = "colon:name?.txt";
+    let file = fs.create_file(root, name, 0o644).unwrap();
+    assert_eq!(fs.lookup(root, name).unwrap().ino, file.ino);
+    // Windows presentation escapes the reserved characters, but the entry
+    // is still reachable through its inode.
+    let entry = fs
+        .readdir(root)
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.ino == file.ino)
+        .expect("created entry must be listed");
+    assert_ne!(entry.name, name);
+    fs.unlink(root, name, file.ino).unwrap();
+    assert!(matches!(fs.lookup(root, name), Err(FsError::NotFound)));
+    fs.shutdown().unwrap();
+}
+
+#[test]
 fn unpinning_the_last_handle_reclaims_an_unlinked_inode() {
     let Some(fixture) = fixture_path() else {
         return;

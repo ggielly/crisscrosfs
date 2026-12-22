@@ -1522,7 +1522,7 @@ impl VfsFileSystem for XfsVfs {
         name: &str,
         mode: u32,
     ) -> FsResult<fs_abstraction::VfsFileInfo> {
-        let name = mangle_str(name)?;
+        let name = unmangle(name)?;
         self.mutate_with_writer(&[parent_ino], |writer| {
             writer.create_file(parent_ino, &name, mode)
         })
@@ -1534,7 +1534,7 @@ impl VfsFileSystem for XfsVfs {
         name: &str,
         mode: u32,
     ) -> FsResult<fs_abstraction::VfsFileInfo> {
-        let name = mangle_str(name)?;
+        let name = unmangle(name)?;
         self.mutate_with_writer(&[parent_ino], |writer| {
             writer.create_directory(parent_ino, &name, mode)
         })
@@ -1546,7 +1546,7 @@ impl VfsFileSystem for XfsVfs {
         name: &str,
         target: &str,
     ) -> FsResult<fs_abstraction::VfsFileInfo> {
-        let name = mangle_str(name)?;
+        let name = unmangle(name)?;
         self.mutate_with_writer(&[parent_ino], |writer| {
             writer.create_symlink(parent_ino, &name, target)
         })
@@ -1558,7 +1558,7 @@ impl VfsFileSystem for XfsVfs {
         parent_ino: u64,
         name: &str,
     ) -> FsResult<fs_abstraction::VfsFileInfo> {
-        let name = mangle_str(name)?;
+        let name = unmangle(name)?;
         self.mutate_with_writer(&[target_ino, parent_ino], |writer| {
             writer.link_inode(target_ino, parent_ino, &name)
         })
@@ -1626,9 +1626,11 @@ impl VfsFileSystem for XfsVfs {
         }
         let locks = self.lock_inodes(&inos)?;
         let _inode_guards: Vec<_> = locks.iter().map(|lock| lock.write()).collect();
+        let old_raw = unmangle(&old_name)?;
+        let new_raw = unmangle(&new_name)?;
         self.mutate_with_writer_locked(|writer| {
             let replaced =
-                writer.rename_inode(old_parent, &old_name, new_parent, &new_name, flags)?;
+                writer.rename_inode(old_parent, &old_raw, new_parent, &new_raw, flags)?;
             if let Some(info) = replaced {
                 if info.nlink == 0 && !self.pinned_inodes.lock().contains_key(&info.ino) {
                     self.clear_pending_locked(info.ino);
@@ -1641,6 +1643,7 @@ impl VfsFileSystem for XfsVfs {
     fn unlink(&self, parent_ino: u64, name: &str, target_ino: u64) -> FsResult<()> {
         self.mutate_with_writer(&[parent_ino, target_ino], |writer| {
             let name = self.canonical_entry_name(parent_ino, name)?;
+            let name = unmangle(&name)?;
             let info = writer.unlink_inode(parent_ino, &name, target_ino)?;
             if info.nlink == 0 && !self.pinned_inodes.lock().contains_key(&target_ino) {
                 // Unallocated delalloc data has no open handle to preserve.

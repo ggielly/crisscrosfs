@@ -781,7 +781,7 @@ impl WriteContext<'_> {
     pub fn create_inode(
         &mut self,
         parent_ino: u64,
-        name: &str,
+        name: &[u8],
         mode: u32,
         symlink_target: Option<&[u8]>,
     ) -> FsResult<VfsFileInfo> {
@@ -794,7 +794,7 @@ impl WriteContext<'_> {
         if self
             .logical_entries(parent_ino, &parent)?
             .iter()
-            .any(|entry| entry.name == name.as_bytes())
+            .any(|entry| entry.name == name)
         {
             return Err(FsError::AlreadyExists);
         }
@@ -874,7 +874,7 @@ impl WriteContext<'_> {
         } else {
             DirFileType::RegularFile
         };
-        let entry = NewDirEntry::new(name.as_bytes(), ino, file_type);
+        let entry = NewDirEntry::new(name, ino, file_type);
 
         self.add_directory_entry(&mut batch, parent_ino, parent_location, &mut parent, &entry)?;
         if is_dir {
@@ -903,14 +903,14 @@ impl WriteContext<'_> {
         )
     }
 
-    pub fn create_file(&mut self, parent: u64, name: &str, mode: u32) -> FsResult<VfsFileInfo> {
+    pub fn create_file(&mut self, parent: u64, name: &[u8], mode: u32) -> FsResult<VfsFileInfo> {
         self.create_inode(parent, name, (mode & 0o7777) | S_IFREG as u32, None)
     }
 
     pub fn create_directory(
         &mut self,
         parent: u64,
-        name: &str,
+        name: &[u8],
         mode: u32,
     ) -> FsResult<VfsFileInfo> {
         self.create_inode(parent, name, (mode & 0o7777) | S_IFDIR as u32, None)
@@ -919,7 +919,7 @@ impl WriteContext<'_> {
     pub fn create_symlink(
         &mut self,
         parent: u64,
-        name: &str,
+        name: &[u8],
         target: &str,
     ) -> FsResult<VfsFileInfo> {
         if target.is_empty() || target.len() > 1024 {
@@ -938,7 +938,7 @@ impl WriteContext<'_> {
         &mut self,
         target_ino: u64,
         parent_ino: u64,
-        name: &str,
+        name: &[u8],
     ) -> FsResult<VfsFileInfo> {
         validate_name(name)?;
         let target_location = self.inode_location(target_ino)?;
@@ -960,7 +960,7 @@ impl WriteContext<'_> {
         if self
             .logical_entries(parent_ino, &parent)?
             .iter()
-            .any(|entry| entry.name == name.as_bytes())
+            .any(|entry| entry.name == name)
         {
             return Err(FsError::AlreadyExists);
         }
@@ -969,7 +969,7 @@ impl WriteContext<'_> {
         } else {
             DirFileType::RegularFile
         };
-        let entry = NewDirEntry::new(name.as_bytes(), target_ino, file_type);
+        let entry = NewDirEntry::new(name, target_ino, file_type);
         let mut batch = WriteBatch::new();
         self.add_directory_entry(&mut batch, parent_ino, parent_location, &mut parent, &entry)?;
         target.core.nlink = target
@@ -1007,7 +1007,7 @@ impl WriteContext<'_> {
     pub fn unlink_inode(
         &mut self,
         parent_ino: u64,
-        name: &str,
+        name: &[u8],
         target_ino: u64,
     ) -> FsResult<VfsFileInfo> {
         validate_name(name)?;
@@ -1021,7 +1021,7 @@ impl WriteContext<'_> {
         let entry = self
             .logical_entries(parent_ino, &parent)?
             .into_iter()
-            .find(|entry| entry.name == name.as_bytes())
+            .find(|entry| entry.name == name)
             .ok_or(FsError::NotFound)?;
         if entry.inode != target_ino {
             return Err(FsError::InvalidArgument);
@@ -1202,7 +1202,7 @@ impl WriteContext<'_> {
         batch: &mut WriteBatch,
         parent_ino: u64,
         parent: &mut Inode,
-        name: &str,
+        name: &[u8],
         target_ino: u64,
     ) -> FsResult<()> {
         if self.superblock.dir_block_log != 0 {
@@ -1212,7 +1212,7 @@ impl WriteContext<'_> {
             DataFork::Local(data) => {
                 let updated = remove_shortform_entry(
                     &data,
-                    name.as_bytes(),
+                    name,
                     self.superblock.is_v5(),
                     self.superblock.has_ftype(),
                 )?;
@@ -1229,7 +1229,7 @@ impl WriteContext<'_> {
                     let directory_parent = Self::block_parent(&raw, self.superblock.has_ftype())?;
                     let updated = remove_block_directory_entry(
                         &raw,
-                        name.as_bytes(),
+                        name,
                         target_ino,
                         self.superblock.has_ftype(),
                         parent_ino,
@@ -1257,8 +1257,7 @@ impl WriteContext<'_> {
                 }
                 let mut entries = self.logical_entries(parent_ino, parent)?;
                 let before = entries.len();
-                entries
-                    .retain(|entry| !(entry.name == name.as_bytes() && entry.inode == target_ino));
+                entries.retain(|entry| !(entry.name == name && entry.inode == target_ino));
                 if entries.len() == before {
                     return Err(FsError::NotFound);
                 }
@@ -1268,8 +1267,7 @@ impl WriteContext<'_> {
             DataFork::Btree { .. } => {
                 let mut entries = self.logical_entries(parent_ino, parent)?;
                 let before = entries.len();
-                entries
-                    .retain(|entry| !(entry.name == name.as_bytes() && entry.inode == target_ino));
+                entries.retain(|entry| !(entry.name == name && entry.inode == target_ino));
                 if entries.len() == before {
                     return Err(FsError::NotFound);
                 }
@@ -1290,9 +1288,9 @@ impl WriteContext<'_> {
     fn exchange_inode_entries(
         &mut self,
         old_parent: u64,
-        old_name: &str,
+        old_name: &[u8],
         new_parent: u64,
-        new_name: &str,
+        new_name: &[u8],
     ) -> FsResult<Option<VfsFileInfo>> {
         validate_name(old_name)?;
         validate_name(new_name)?;
@@ -1313,12 +1311,12 @@ impl WriteContext<'_> {
         let source = self
             .logical_entries(old_parent, &old_parent_inode)?
             .into_iter()
-            .find(|entry| entry.name == old_name.as_bytes())
+            .find(|entry| entry.name == old_name)
             .ok_or(FsError::NotFound)?;
         let destination = self
             .logical_entries(new_parent, &new_parent_inode)?
             .into_iter()
-            .find(|entry| entry.name == new_name.as_bytes())
+            .find(|entry| entry.name == new_name)
             .ok_or(FsError::NotFound)?;
         if source.inode == destination.inode {
             return Ok(None);
@@ -1364,18 +1362,14 @@ impl WriteContext<'_> {
                 old_parent,
                 old_location,
                 &mut old_parent_inode,
-                &NewDirEntry::new(
-                    old_name.as_bytes(),
-                    destination.inode,
-                    destination.file_type,
-                ),
+                &NewDirEntry::new(old_name, destination.inode, destination.file_type),
             )?;
             self.add_directory_entry(
                 &mut batch,
                 new_parent,
                 new_location,
                 &mut old_parent_inode,
-                &NewDirEntry::new(new_name.as_bytes(), source.inode, source.file_type),
+                &NewDirEntry::new(new_name, source.inode, source.file_type),
             )?;
             new_parent_inode = old_parent_inode.clone();
         } else {
@@ -1391,18 +1385,14 @@ impl WriteContext<'_> {
                 old_parent,
                 old_location,
                 &mut old_parent_inode,
-                &NewDirEntry::new(
-                    old_name.as_bytes(),
-                    destination.inode,
-                    destination.file_type,
-                ),
+                &NewDirEntry::new(old_name, destination.inode, destination.file_type),
             )?;
             self.add_directory_entry(
                 &mut batch,
                 new_parent,
                 new_location,
                 &mut new_parent_inode,
-                &NewDirEntry::new(new_name.as_bytes(), source.inode, source.file_type),
+                &NewDirEntry::new(new_name, source.inode, source.file_type),
             )?;
             if source_inode.core.is_dir() {
                 self.set_directory_parent(
@@ -1448,9 +1438,9 @@ impl WriteContext<'_> {
     pub fn rename_inode(
         &mut self,
         old_parent: u64,
-        old_name: &str,
+        old_name: &[u8],
         new_parent: u64,
-        new_name: &str,
+        new_name: &[u8],
         flags: RenameFlags,
     ) -> FsResult<Option<VfsFileInfo>> {
         if flags.exchange {
@@ -1476,14 +1466,14 @@ impl WriteContext<'_> {
         let source = self
             .logical_entries(old_parent, &old_parent_inode)?
             .into_iter()
-            .find(|entry| entry.name == old_name.as_bytes())
+            .find(|entry| entry.name == old_name)
             .ok_or(FsError::NotFound)?;
         let target_location = self.inode_location(source.inode)?;
         let mut target = self.read_inode(source.inode, target_location)?;
         let destination = self
             .logical_entries(new_parent, &new_parent_inode)?
             .into_iter()
-            .find(|entry| entry.name == new_name.as_bytes());
+            .find(|entry| entry.name == new_name);
         if let Some(destination) = &destination {
             if destination.inode == source.inode {
                 return Ok(None);
@@ -1571,7 +1561,7 @@ impl WriteContext<'_> {
             )?;
         }
 
-        let new_entry = NewDirEntry::new(new_name.as_bytes(), source.inode, source.file_type);
+        let new_entry = NewDirEntry::new(new_name, source.inode, source.file_type);
         self.add_directory_entry(
             &mut batch,
             new_parent,
@@ -1850,7 +1840,7 @@ impl WriteContext<'_> {
             .into_iter()
             .map(|entry| {
                 Ok(NewDirEntry {
-                    name: entry.name.as_bytes().to_vec(),
+                    name: crate::name_mangling::unmangle(&entry.name)?,
                     inode: entry.ino,
                     file_type: match entry.file_type {
                         fs_abstraction::VfsFileType::RegularFile => DirFileType::RegularFile,
@@ -1892,20 +1882,7 @@ impl WriteContext<'_> {
         if self.superblock.dir_block_log != 0 {
             return Err(FsError::NotSupported);
         }
-        // `entries` carries Windows presentation names (see `name_mangling`).
-        // The on-disk directory must store the original XFS bytes, otherwise
-        // every rebuild would escape names a second time.
-        let entries: Vec<NewDirEntry> = entries
-            .iter()
-            .map(|entry| {
-                let name = std::str::from_utf8(&entry.name).map_err(|_| FsError::Corrupted)?;
-                Ok(NewDirEntry {
-                    name: crate::name_mangling::unmangle(name)?,
-                    inode: entry.inode,
-                    file_type: entry.file_type,
-                })
-            })
-            .collect::<FsResult<_>>()?;
+        // `entries` already carries raw on-disk name bytes.
         let block_size = self.superblock.block_size as usize;
         let block_size_u64 = u64::from(self.superblock.block_size);
         let data_count = leaf_directory_data_block_count(
@@ -2064,6 +2041,7 @@ impl WriteContext<'_> {
         parent: &mut Inode,
         entry: &NewDirEntry,
     ) -> FsResult<()> {
+        // Entries always carry raw on-disk name bytes.
         if self.superblock.dir_block_log != 0 {
             return Err(FsError::NotSupported);
         }
@@ -2701,15 +2679,12 @@ fn total_inode_count(sb: &Superblock) -> FsResult<u64> {
         .ok_or(FsError::ArithmeticOverflow)
 }
 
-fn validate_name(name: &str) -> FsResult<()> {
+fn validate_name(name: &[u8]) -> FsResult<()> {
     if name.is_empty()
-        || name == "."
-        || name == ".."
+        || name == b"."
+        || name == b".."
         || name.len() > 255
-        || name
-            .as_bytes()
-            .iter()
-            .any(|byte| matches!(byte, 0 | b'/' | b'\\'))
+        || name.iter().any(|byte| matches!(byte, 0 | b'/' | b'\\'))
     {
         return Err(FsError::InvalidPath);
     }
