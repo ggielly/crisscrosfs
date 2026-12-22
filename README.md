@@ -81,7 +81,8 @@ Use `--case-insensitive` to accept case-insensitive lookup (ambiguous names are 
 The writer fails closed rather than silently producing incomplete metadata:
 
 - New inode chunks may grow the INOBT/FINOBT by allocating additional tree blocks from the same allocation group; surplus tree blocks are returned to free space when the tree shrinks. The chunk's inode images are written and flushed before the transaction that links them commits, so a crash before that commit leaves inode bytes only in still-free space.
-- Realtime or quota-enabled filesystems and RMAP-backed allocation groups are rejected.
+- Realtime or quota-enabled filesystems are rejected.
+- RMAPBT owner/offset records and AGF counters are maintained, but only with synthetic tests: no RMAPBT image is available for real validation.
 - REFCOUNBT is parsed and rebuilt at any depth; shared and CoW staging extents are rejected, and refcount records are not mutated.
 - A transaction larger than one 32 KiB log record is split across records with `XLOG_CONTINUE_TRANS` operations, which both commit and recovery reassemble. Grouped flushes of many dirty inodes are also split into several records, and records wrap to the beginning of the log with a new cycle number when they do not fit.
 - WinFsp read/write/readdir callbacks return asynchronously, but the VFS interface itself remains synchronous and executes on a bounded worker pool. Disk completion uses IOCP; IoRing and fully async VFS traits are not implemented.
@@ -117,9 +118,9 @@ target\debug\crisscrossfs-gui.exe
 crisscrossfs.exe gui
 ```
 
-The tray icon offers *Show CrissCrossFS*, *Unmount all* and *Exit*. The GUI and the
-CLI share the same mount layer, so a volume mounted from the GUI behaves exactly
-like one mounted with `crisscrossfs mount`.
+The tray icon offers *Show CrissCrossFS*, *Unmount all*, *Open settings folder*
+and *Exit*. The GUI and the CLI share the same mount layer, so a volume mounted
+from the GUI behaves exactly like one mounted with `crisscrossfs mount`.
 
 The list shows the source, XFS label, size and mount status of every detected
 volume. Selecting a row fills the details pane below it: for image files it
@@ -210,7 +211,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
 ```
 
-The suite includes real XFS v5 fixtures under `test-images/`, VFS read/readdir regressions, and `crates/xfs-vfs/tests/write_image.rs`, which mutates only a disposable temporary copy. The bundled fixtures use reflink/refcount. REFCOUNBT is parsed and preserved and shared extents are refused, so the writable tests mount them directly; RMAPBT images remain read-only. Sparse-inode filesystems are supported. The write suite covers allocation, sparse writes, truncate, BMBT conversion, directory growth, namespace operations, the delalloc backpressure flush, inode-chunk growth after the existing free inodes are exhausted, clean shutdown, and read-only reopen. The driver has also been mounted through WinFsp on Windows (read-only and writable, with a simulated crash and replay). Linux `xfs_repair` and a Linux mount round trip are still required before release.
+The suite includes real XFS v5 fixtures under `test-images/`, VFS read/readdir regressions, and `crates/xfs-vfs/tests/write_image.rs`, which mutates only a disposable temporary copy. The bundled fixtures use reflink/refcount. REFCOUNBT is parsed and preserved and shared extents are refused, so the writable tests mount them directly; RMAPBT has synthetic allocator coverage only, since no RMAPBT fixture is available. Sparse-inode filesystems are supported. The write suite covers allocation, sparse writes, truncate, BMBT conversion, directory growth, namespace operations, the delalloc backpressure flush, inode-chunk growth after the existing free inodes are exhausted, clean shutdown, and read-only reopen. The driver has also been mounted through WinFsp on Windows (read-only and writable, with a simulated crash and replay). Linux `xfs_repair` and a Linux mount round trip are still required before release.
 
 ## Fuzzing
 

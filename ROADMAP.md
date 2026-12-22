@@ -1,6 +1,6 @@
 # CrissCrossFS Implementation Roadmap
 
-> **Version**: 6.7
+> **Version**: 6.8
 > **Last Updated**: 2026-12-22
 > **Overall Status**: 🚧 Experimental read/write image support
 
@@ -73,6 +73,7 @@ fs-abstraction → xfs-rs → xfs-vfs → fs-winfsp-glue
 - [x] Attribute-fork preservation during inode serialization
 - [x] Disposable real-image write regression and clean read-only reopen on the bundled reflink fixture
 - [x] Writable mounts of reflink images: REFCOUNBT preserved at any depth and shared/CoW extents refused
+- [x] RMAP owner/offset tracking for allocated/freed extents, fixed-point tree rebuild and AGF root/level/block counters (synthetic tests only)
 - [x] Writable reopen cross-checks AGI/INOBT/FINOBT counters and BNO/CNT free space
 - [x] Filesystem-full failure, inode-chunk growth, DA-node directory growth, and attribute-fork preservation regressions
 - [x] WinFsp policy permits writable regular image files only
@@ -83,7 +84,7 @@ fs-abstraction → xfs-rs → xfs-vfs → fs-winfsp-glue
 The writer fails closed for these cases:
 
 - New chunks are unavailable on allocation groups whose free space cannot satisfy the chunk alignment.
-- Realtime or quota-enabled filesystems and RMAP-backed allocation groups.
+- Realtime or quota-enabled filesystems.
 - REFCOUNBT mutation, including shared-refcount and CoW staging extents.
 - Extended-attribute mutation.
 - Physical-device writes and service auto-mount writes.
@@ -127,7 +128,7 @@ The writer fails closed for these cases:
 ### Priority 2: bounded writer completion
 
 1. Add integration coverage for new inode-chunk allocation on a writable image (geometry, records, initialization, and AGI/superblock accounting are unit-tested).
-2. Implement RMAP updates or retain explicit rejection.
+2. Validate RMAP updates against a real RMAPBT image (`mkfs.xfs -m rmapbt=1` on Linux).
 3. Add refcount-record mutation and CoW staging only with a complete reflink transaction model.
 4. Add crash-injection coverage for recovery across a log wrap.
 5. Add attribute-fork mutation only with complete local/remote attribute codecs.

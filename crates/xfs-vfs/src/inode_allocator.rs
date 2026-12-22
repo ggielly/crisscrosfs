@@ -21,7 +21,7 @@ use xfs_rs::{
 };
 
 use crate::{
-    allocator::{BlockAllocator, FreeExtent},
+    allocator::{BlockAllocator, ExtentOwner, FreeExtent},
     io::{read_exact_at, write_exact_at, ClosureBlockReader},
     transaction::{MetadataKind, WriteBatch},
 };
@@ -317,19 +317,21 @@ impl InodeAllocator {
                 };
                 (ibt_needed, fibt_needed)
             };
-            let allocation = match allocator.allocate_blocks_aligned_in_ag(ag, blocks, alignment) {
-                Ok(allocation) => allocation,
-                Err(FsError::NoSpace) => continue,
-                Err(error) => return Err(error),
-            };
+            let chunk_owner = ExtentOwner::metadata(xfs_rs::XFS_RMAP_OWN_INODES);
+            let allocation =
+                match allocator.allocate_blocks_aligned_in_ag(ag, blocks, alignment, chunk_owner) {
+                    Ok(allocation) => allocation,
+                    Err(FsError::NoSpace) => continue,
+                    Err(error) => return Err(error),
+                };
             let ibt_extra = match Self::allocate_extra_blocks(allocator, ag, ibt_needed) {
                 Ok(extra) => extra,
                 Err(FsError::NoSpace) => {
-                    let _ = allocator.free_blocks(allocation);
+                    let _ = allocator.free_blocks(allocation, chunk_owner);
                     continue;
                 }
                 Err(error) => {
-                    let _ = allocator.free_blocks(allocation);
+                    let _ = allocator.free_blocks(allocation, chunk_owner);
                     return Err(error);
                 }
             };
@@ -362,16 +364,20 @@ impl InodeAllocator {
         count: usize,
     ) -> FsResult<Vec<u32>> {
         let mut blocks = Vec::with_capacity(count);
+        let owner = ExtentOwner::metadata(xfs_rs::XFS_RMAP_OWN_INOBT);
         for _ in 0..count {
-            match allocator.allocate_blocks_aligned_in_ag(ag, 1, 1) {
+            match allocator.allocate_blocks_aligned_in_ag(ag, 1, 1, owner) {
                 Ok(extent) => blocks.push(extent.ag_block),
                 Err(error) => {
                     for block in blocks.drain(..) {
-                        let _ = allocator.free_blocks(FreeExtent {
-                            ag_num: ag,
-                            ag_block: block,
-                            block_count: 1,
-                        });
+                        let _ = allocator.free_blocks(
+                            FreeExtent {
+                                ag_num: ag,
+                                ag_block: block,
+                                block_count: 1,
+                            },
+                            owner,
+                        );
                     }
                     return Err(error);
                 }
@@ -382,13 +388,16 @@ impl InodeAllocator {
 
     fn release_blocks(allocator: &mut BlockAllocator, chunk: FreeExtent, extras: &[u32]) {
         for &block in extras {
-            let _ = allocator.free_blocks(FreeExtent {
-                ag_num: chunk.ag_num,
-                ag_block: block,
-                block_count: 1,
-            });
+            let _ = allocator.free_blocks(
+                FreeExtent {
+                    ag_num: chunk.ag_num,
+                    ag_block: block,
+                    block_count: 1,
+                },
+                ExtentOwner::metadata(xfs_rs::XFS_RMAP_OWN_INOBT),
+            );
         }
-        let _ = allocator.free_blocks(chunk);
+        let _ = allocator.free_blocks(chunk, ExtentOwner::metadata(xfs_rs::XFS_RMAP_OWN_INODES));
     }
 
     /// Link an already-initialized chunk into the AGI and the inode B+trees.
@@ -790,11 +799,14 @@ impl InodeAllocator {
             // rebuilt by the block allocator in the same transaction.
             let pending = std::mem::take(&mut state.pending_chunk_free);
             for block in pending {
-                allocator.free_blocks(FreeExtent {
-                    ag_num: ag,
-                    ag_block: block,
-                    block_count: 1,
-                })?;
+                allocator.free_blocks(
+                    FreeExtent {
+                        ag_num: ag,
+                        ag_block: block,
+                        block_count: 1,
+                    },
+                    ExtentOwner::metadata(xfs_rs::XFS_RMAP_OWN_INODES),
+                )?;
             }
             let ibt_records: Vec<Vec<u8>> = state
                 .ibt_records
@@ -920,11 +932,14 @@ impl InodeAllocator {
             if planned.contains(&block) {
                 continue;
             }
-            allocator.free_blocks(FreeExtent {
-                ag_num: ag,
-                ag_block: block,
-                block_count: 1,
-            })?;
+            allocator.free_blocks(
+                FreeExtent {
+                    ag_num: ag,
+                    ag_block: block,
+                    block_count: 1,
+                },
+                ExtentOwner::metadata(xfs_rs::XFS_RMAP_OWN_INOBT),
+            )?;
         }
         Ok(())
     }

@@ -23,6 +23,7 @@ use xfs_rs::{
         leaf1_record_capacity,
         leaf_directory_data_block_count,
         node_directory_block_counts,
+        node_directory_logical_blocks,
         parse_block_directory,
         remove_block_directory_entry,
         remove_shortform_entry,
@@ -37,7 +38,7 @@ use xfs_rs::{
 };
 
 use crate::{
-    allocator::BlockAllocator,
+    allocator::{BlockAllocator, ExtentOwner},
     inode::inode_to_file_info,
     inode_allocator::InodeAllocator,
     inode_write::{nblocks_from_fs_blocks, serialize_inode, touch_inode},
@@ -414,7 +415,7 @@ impl WriteContext<'_> {
                 // holes are allocated by the per-file-block loop below, so a
                 // sparse write does not materialize every intervening block.
                 let blocks = u64::from(!local.is_empty());
-                let extents = self.allocate_extents(0, blocks)?;
+                let extents = self.allocate_extents(ino, 0, blocks)?;
                 let byte_len = usize::try_from(
                     blocks
                         .checked_mul(block_size)
@@ -469,7 +470,9 @@ impl WriteContext<'_> {
                     extents[index].is_unwritten,
                 )
             } else {
-                let allocation = self.allocator.allocate_blocks(1)?;
+                let allocation = self
+                    .allocator
+                    .allocate_blocks(1, ExtentOwner::new(ino, file_block))?;
                 let disk_block = allocation.to_absolute_block(self.superblock.ag_blocks)?;
                 let insert_at = extents
                     .iter()
@@ -644,7 +647,11 @@ impl WriteContext<'_> {
                     let mut retained = Vec::with_capacity(extents.len());
                     for mut extent in extents.drain(..) {
                         if extent.file_offset >= target_blocks {
-                            self.free_absolute_extent(extent.start_block, extent.block_count)?;
+                            self.free_absolute_extent(
+                                extent.start_block,
+                                extent.block_count,
+                                ExtentOwner::new(ino, extent.file_offset),
+                            )?;
                             continue;
                         }
                         let extent_end = extent.file_end()?;
@@ -656,7 +663,11 @@ impl WriteContext<'_> {
                                     .start_block
                                     .checked_add(u64::from(keep))
                                     .ok_or(FsError::ArithmeticOverflow)?;
-                                self.free_absolute_extent(start, freed)?;
+                                self.free_absolute_extent(
+                                    start,
+                                    freed,
+                                    ExtentOwner::new(ino, extent.file_offset + u64::from(keep)),
+                                )?;
                                 extent.block_count = keep;
                             }
                         }
@@ -693,7 +704,7 @@ impl WriteContext<'_> {
                     } else {
                         let existing = data.clone();
                         let blocks = (existing.len() as u64).div_ceil(block_size);
-                        let extents = self.allocate_extents(0, blocks)?;
+                        let extents = self.allocate_extents(ino, 0, blocks)?;
                         let byte_len = usize::try_from(
                             blocks
                                 .checked_mul(block_size)
@@ -1162,7 +1173,11 @@ impl WriteContext<'_> {
             DataFork::Local(_) | DataFork::Empty | DataFork::Device { .. } => {}
             DataFork::Extents(extents) => {
                 for extent in extents {
-                    self.free_absolute_extent(extent.start_block, extent.block_count)?;
+                    self.free_absolute_extent(
+                        extent.start_block,
+                        extent.block_count,
+                        ExtentOwner::new(inode.core.ino, extent.file_offset),
+                    )?;
                 }
             }
             DataFork::Btree {
@@ -1182,10 +1197,17 @@ impl WriteContext<'_> {
                     self.superblock.block_size as usize,
                 )?;
                 for extent in extents {
-                    self.free_absolute_extent(extent.start_block, extent.block_count)?;
+                    self.free_absolute_extent(
+                        extent.start_block,
+                        extent.block_count,
+                        ExtentOwner::new(inode.core.ino, extent.file_offset),
+                    )?;
                 }
                 for block in self.collect_bmbt_blocks(&root, inode.core.ino)? {
-                    self.free_absolute_block(block)?;
+                    self.free_absolute_block(
+                        block,
+                        ExtentOwner::new(inode.core.ino, xfs_rs::XFS_RMAP_OFF_BMBT_BLOCK),
+                    )?;
                 }
             }
         }
@@ -1909,10 +1931,15 @@ impl WriteContext<'_> {
                     .checked_add(1)
                     .ok_or(FsError::ArithmeticOverflow)?;
                 let mut new_blocks = Vec::with_capacity(total);
-                for _ in 0..total {
+                for index in 0..total {
+                    let offset = if index < data_count {
+                        index as u64
+                    } else {
+                        leaf_offset
+                    };
                     new_blocks.push(
                         self.allocator
-                            .allocate_blocks(1)?
+                            .allocate_blocks(1, ExtentOwner::new(ino, offset))?
                             .to_absolute_block(self.superblock.ag_blocks)?,
                     );
                 }
@@ -1948,11 +1975,13 @@ impl WriteContext<'_> {
                     self.superblock.has_ftype(),
                 )?;
                 let total = counts.total()?;
+                let logicals =
+                    node_directory_logical_blocks(&counts, block_size, self.superblock.is_v5())?;
                 let mut new_blocks = Vec::with_capacity(total);
-                for _ in 0..total {
+                for offset in logicals {
                     new_blocks.push(
                         self.allocator
-                            .allocate_blocks(1)?
+                            .allocate_blocks(1, ExtentOwner::new(ino, offset))?
                             .to_absolute_block(self.superblock.ag_blocks)?,
                     );
                 }
@@ -1992,7 +2021,11 @@ impl WriteContext<'_> {
             _ => return Err(FsError::NotSupported),
         };
         for extent in &old_extents {
-            self.free_absolute_extent(extent.start_block, extent.block_count)?;
+            self.free_absolute_extent(
+                extent.start_block,
+                extent.block_count,
+                ExtentOwner::new(ino, extent.file_offset),
+            )?;
         }
 
         let buffers = data_blocks
@@ -2081,7 +2114,9 @@ impl WriteContext<'_> {
                         let allocated_absolute;
                         let raw = match probe {
                             Ok(_) => {
-                                let block = self.allocator.allocate_blocks(1)?;
+                                let block = self
+                                    .allocator
+                                    .allocate_blocks(1, ExtentOwner::new(parent_ino, 0))?;
                                 let absolute =
                                     block.to_absolute_block(self.superblock.ag_blocks)?;
                                 allocated_absolute = Some(absolute);
@@ -2214,13 +2249,13 @@ impl WriteContext<'_> {
             .ok_or(FsError::ArithmeticOverflow)
     }
 
-    fn free_absolute_extent(&mut self, start: u64, count: u32) -> FsResult<()> {
+    fn free_absolute_extent(&mut self, start: u64, count: u32, owner: ExtentOwner) -> FsResult<()> {
         let extent = crate::allocator::FreeExtent::from_absolute_block(
             start,
             count,
             self.superblock.ag_blocks,
         )?;
-        self.allocator.free_blocks(extent)
+        self.allocator.free_blocks(extent, owner)
     }
 
     fn rebuild_data_fork(
@@ -2242,7 +2277,10 @@ impl WriteContext<'_> {
             {
                 let root = BmbtRoot::parse(data, *level, *num_recs)?;
                 for block in self.collect_bmbt_blocks(&root, ino)? {
-                    self.free_absolute_block(block)?;
+                    self.free_absolute_block(
+                        block,
+                        ExtentOwner::new(ino, xfs_rs::XFS_RMAP_OFF_BMBT_BLOCK),
+                    )?;
                 }
             }
             inode.core.format = InodeFormat::Extents;
@@ -2269,7 +2307,7 @@ impl WriteContext<'_> {
             for _ in existing.len()..required {
                 extra.push(
                     self.allocator
-                        .allocate_blocks(1)?
+                        .allocate_blocks(1, ExtentOwner::new(ino, xfs_rs::XFS_RMAP_OFF_BMBT_BLOCK))?
                         .to_absolute_block(self.superblock.ag_blocks)?,
                 );
             }
@@ -2291,7 +2329,10 @@ impl WriteContext<'_> {
                 .chain(extra)
                 .filter(|block| !used.contains(block))
             {
-                self.free_absolute_block(block)?;
+                self.free_absolute_block(
+                    block,
+                    ExtentOwner::new(ino, xfs_rs::XFS_RMAP_OFF_BMBT_BLOCK),
+                )?;
             }
             for (block, buffer) in plan.blocks.iter().copied().zip(&plan.buffers) {
                 let offset = block
@@ -2370,10 +2411,10 @@ impl WriteContext<'_> {
         Ok(())
     }
 
-    fn free_absolute_block(&mut self, block: u64) -> FsResult<()> {
+    fn free_absolute_block(&mut self, block: u64, owner: ExtentOwner) -> FsResult<()> {
         let extent =
             crate::allocator::FreeExtent::from_absolute_block(block, 1, self.superblock.ag_blocks)?;
-        self.allocator.free_blocks(extent)
+        self.allocator.free_blocks(extent, owner)
     }
 
     fn commit_inode(&mut self, ino: u64, location: InodeLocation, inode: Inode) -> FsResult<()> {
@@ -2418,13 +2459,20 @@ impl WriteContext<'_> {
         Ok(info)
     }
 
-    fn allocate_extents(&mut self, file_offset: u64, blocks: u64) -> FsResult<Vec<Extent>> {
+    fn allocate_extents(
+        &mut self,
+        ino: u64,
+        file_offset: u64,
+        blocks: u64,
+    ) -> FsResult<Vec<Extent>> {
         let mut extents = Vec::new();
         let mut current = file_offset;
         let mut remaining = blocks;
         while remaining != 0 {
             let count = remaining.min(0x001F_FFFF).min(u32::MAX as u64) as u32;
-            let allocation = self.allocator.allocate_blocks(count)?;
+            let allocation = self
+                .allocator
+                .allocate_blocks(count, ExtentOwner::new(ino, current))?;
             extents.push(Extent {
                 file_offset: current,
                 start_block: allocation.to_absolute_block(self.superblock.ag_blocks)?,

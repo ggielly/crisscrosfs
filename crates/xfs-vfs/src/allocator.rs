@@ -10,6 +10,7 @@ use std::{collections::BTreeMap, sync::Arc};
 use fs_abstraction::{BlockDevice, FsError, FsResult};
 use xfs_rs::{
     freespace::AllocRec,
+    rmap::RmapTree,
     short_btree::{
         collect_short_btree_checked,
         plan_short_btree,
@@ -64,6 +65,26 @@ impl FreeExtent {
     }
 }
 
+/// Owner recorded in the reverse-map tree for an allocated extent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExtentOwner {
+    /// Inode number or `XFS_RMAP_OWN_*` metadata owner.
+    pub owner: u64,
+    /// Offset inside the owner, including the high flag bits.
+    pub offset: u64,
+}
+
+impl ExtentOwner {
+    pub const fn new(owner: u64, offset: u64) -> Self {
+        Self { owner, offset }
+    }
+
+    /// Metadata owned by a special owner with offset zero.
+    pub const fn metadata(owner: u64) -> Self {
+        Self { owner, offset: 0 }
+    }
+}
+
 #[derive(Debug)]
 struct AgState {
     agf: AgFreeHeader,
@@ -71,7 +92,36 @@ struct AgState {
     cnt: ShortBtreeSnapshot,
     free: Vec<AllocRec>,
     refcount: Option<xfs_rs::refcount::RefcountTree>,
+    rmap: Option<RmapTree>,
+    /// Blocks allocated in this transaction to grow the rmap tree.
+    rmap_extra: Vec<u32>,
     dirty: bool,
+}
+
+impl AgState {
+    fn rmap_add(&mut self, extent: FreeExtent, owner: ExtentOwner) -> FsResult<()> {
+        if let Some(tree) = &mut self.rmap {
+            tree.add(
+                extent.ag_block,
+                extent.block_count,
+                owner.owner,
+                owner.offset,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn rmap_remove(&mut self, extent: FreeExtent, owner: ExtentOwner) -> FsResult<()> {
+        if let Some(tree) = &mut self.rmap {
+            tree.remove(
+                extent.ag_block,
+                extent.block_count,
+                owner.owner,
+                owner.offset,
+            )?;
+        }
+        Ok(())
+    }
 }
 
 /// Transaction-scoped allocator. One instance may serve several allocations,
@@ -97,7 +147,7 @@ impl BlockAllocator {
     }
 
     /// Allocate one contiguous extent, searching AGs in order.
-    pub fn allocate_blocks(&mut self, count: u32) -> FsResult<FreeExtent> {
+    pub fn allocate_blocks(&mut self, count: u32, owner: ExtentOwner) -> FsResult<FreeExtent> {
         if count == 0 {
             return Err(FsError::InvalidArgument);
         }
@@ -121,6 +171,14 @@ impl BlockAllocator {
                 if let Some(tree) = &state.refcount {
                     tree.ensure_unshared(start, count, ag_blocks)?;
                 }
+                state.rmap_add(
+                    FreeExtent {
+                        ag_num: ag,
+                        ag_block: start,
+                        block_count: count,
+                    },
+                    owner,
+                )?;
                 state.free.remove(index);
                 if allocated_end < end {
                     state.free.insert(
@@ -154,6 +212,7 @@ impl BlockAllocator {
         ag: u32,
         count: u32,
         alignment: u32,
+        owner: ExtentOwner,
     ) -> FsResult<FreeExtent> {
         if count == 0 || alignment == 0 || !alignment.is_power_of_two() {
             return Err(FsError::InvalidArgument);
@@ -181,6 +240,14 @@ impl BlockAllocator {
             if let Some(tree) = &state.refcount {
                 tree.ensure_unshared(start, count, ag_blocks)?;
             }
+            state.rmap_add(
+                FreeExtent {
+                    ag_num: ag,
+                    ag_block: start,
+                    block_count: count,
+                },
+                owner,
+            )?;
             let record = state.free.remove(index);
             let allocation_end = start
                 .checked_add(count)
@@ -209,7 +276,7 @@ impl BlockAllocator {
     }
 
     /// Return a contiguous extent to the free pool.
-    pub fn free_blocks(&mut self, extent: FreeExtent) -> FsResult<()> {
+    pub fn free_blocks(&mut self, extent: FreeExtent, owner: ExtentOwner) -> FsResult<()> {
         if extent.block_count == 0 || extent.ag_num >= self.sb.ag_count {
             return Err(FsError::InvalidArgument);
         }
@@ -236,6 +303,7 @@ impl BlockAllocator {
         if let Some(tree) = &state.refcount {
             tree.ensure_unshared(start, extent.block_count, ag_blocks)?;
         }
+        state.rmap_remove(extent, owner)?;
         state.free.push(AllocRec {
             start_block: start,
             block_count: extent.block_count,
@@ -283,23 +351,35 @@ impl BlockAllocator {
             .map(|ag| Ok((ag, self.ag_header_offset(ag, 1)?)))
             .collect::<FsResult<_>>()?;
         for (&ag_num, state) in self.states.iter_mut().filter(|(_, state)| state.dirty) {
-            let mut bno_records: Vec<Vec<u8>> = state
-                .free
-                .iter()
-                .map(|rec| rec.to_bytes().to_vec())
-                .collect();
-            let mut cnt_records: Vec<AllocRec> = state.free.clone();
+            let block_size = sb.block_size as usize;
+            let is_v5 = sb.is_v5();
+            let mut free = state.free.clone();
+            let rmap_plan = stage_rmap(
+                state,
+                &mut free,
+                &mut self.free_block_delta,
+                self.sb.ag_blocks,
+                block_size,
+                self.sb.sector_size as usize,
+                self.sb.metadata_uuid(),
+                ag_num,
+            )?;
+            eprintln!(
+                "rmap plan = {:?}",
+                rmap_plan
+                    .as_ref()
+                    .map(|plan| (plan.blocks.len(), plan.levels.len()))
+            );
+            let mut bno_records: Vec<Vec<u8>> =
+                free.iter().map(|rec| rec.to_bytes().to_vec()).collect();
+            let mut cnt_records: Vec<AllocRec> = free.clone();
             cnt_records.sort_by_key(|rec| (rec.block_count, rec.start_block));
             let mut cnt_records: Vec<Vec<u8>> = cnt_records
                 .iter()
                 .map(|rec| rec.to_bytes().to_vec())
                 .collect();
-
-            let block_size = sb.block_size as usize;
-            let is_v5 = sb.is_v5();
             let mut bno_extra = Vec::new();
             let mut cnt_extra = Vec::new();
-            let mut free = state.free.clone();
 
             // Rebuilding may itself need more node blocks, and freeing surplus
             // nodes creates new free extents. Iterate to a stable shape.
@@ -320,6 +400,11 @@ impl BlockAllocator {
                 let cnt_candidates = state.cnt.blocks.len() + cnt_extra.len();
                 let bno_need = bno_required.saturating_sub(bno_candidates);
                 let cnt_need = cnt_required.saturating_sub(cnt_candidates);
+                if (bno_need != 0 || cnt_need != 0) && rmap_plan.is_some() {
+                    // Growing BNO/CNT would allocate blocks absent from the
+                    // already-planned reverse-map tree.
+                    return Err(FsError::NotSupported);
+                }
                 if bno_need != 0 || cnt_need != 0 {
                     let taken =
                         take_free_blocks(&mut free, bno_need, &mut bno_extra, self.sb.ag_blocks)?;
@@ -470,6 +555,24 @@ impl BlockAllocator {
                     )?;
                 }
             }
+            if let Some(plan) = rmap_plan {
+                for (block, buffer) in plan.blocks {
+                    let absolute = (ag_num as u64)
+                        .checked_mul(sb.ag_blocks as u64)
+                        .and_then(|value| value.checked_add(u64::from(block)))
+                        .ok_or(FsError::ArithmeticOverflow)?;
+                    let offset = absolute
+                        .checked_mul(sb.block_size as u64)
+                        .ok_or(FsError::ArithmeticOverflow)?;
+                    batch.stage(
+                        device.as_ref(),
+                        offset,
+                        buffer,
+                        MetadataKind::Btree,
+                        filesystem_size,
+                    )?;
+                }
+            }
         }
 
         Ok(())
@@ -479,6 +582,17 @@ impl BlockAllocator {
     /// a complete on-disk allocation group.
     #[cfg(test)]
     pub(crate) fn insert_test_ag(&mut self, ag: u32, free: Vec<AllocRec>) {
+        self.insert_test_ag_with_rmap(ag, free, None)
+    }
+
+    /// Install an in-memory AG state with an optional reverse-map tree.
+    #[cfg(test)]
+    pub(crate) fn insert_test_ag_with_rmap(
+        &mut self,
+        ag: u32,
+        free: Vec<AllocRec>,
+        rmap: Option<RmapTree>,
+    ) {
         let mut raw = vec![0u8; 512];
         raw[0..4].copy_from_slice(&xfs_rs::constants::XFS_AGF_MAGIC.to_be_bytes());
         raw[4..8].copy_from_slice(&1u32.to_be_bytes());
@@ -505,6 +619,8 @@ impl BlockAllocator {
                 },
                 free,
                 refcount: None,
+                rmap,
+                rmap_extra: Vec::new(),
                 dirty: false,
             },
         );
@@ -533,11 +649,6 @@ impl BlockAllocator {
             };
             if agf.seq_number != ag_num || u64::from(agf.length) != expected_length {
                 return Err(FsError::Corrupted);
-            }
-            // RMAP updates are not implemented. Refuse rather than silently
-            // allocating blocks absent from the reverse-map tree.
-            if agf.rmap_root != 0 || agf.rmap_blocks != 0 {
-                return Err(FsError::NotSupported);
             }
 
             let read_block = |block| self.read_block(block);
@@ -586,6 +697,29 @@ impl BlockAllocator {
                 }
                 Some(tree)
             } else if agf.refcount_blocks != 0 || agf.refcount_level != 0 {
+                return Err(FsError::Corrupted);
+            } else {
+                None
+            };
+            let rmap = if agf.rmap_root != 0 || agf.rmap_blocks != 0 {
+                if agf.rmap_root == 0 || agf.rmap_level == 0 {
+                    return Err(FsError::Corrupted);
+                }
+                let tree = RmapTree::parse(
+                    &reader,
+                    ag_num,
+                    agf.rmap_root,
+                    u16::try_from(agf.rmap_level - 1).map_err(|_| FsError::Corrupted)?,
+                    self.sb.ag_blocks,
+                    self.sb.block_size as usize,
+                    self.sb.sector_size as usize,
+                    self.sb.metadata_uuid(),
+                )?;
+                if tree.block_count() != agf.rmap_blocks as usize {
+                    return Err(FsError::Corrupted);
+                }
+                Some(tree)
+            } else if agf.rmap_blocks != 0 || agf.rmap_level != 0 {
                 return Err(FsError::Corrupted);
             } else {
                 None
@@ -641,6 +775,8 @@ impl BlockAllocator {
                     cnt,
                     free,
                     refcount,
+                    rmap,
+                    rmap_extra: Vec::new(),
                     dirty: false,
                 },
             );
@@ -679,6 +815,98 @@ fn align_up(value: u32, alignment: u32) -> FsResult<u32> {
         .checked_add(alignment - 1)
         .map(|rounded| rounded & !(alignment - 1))
         .ok_or(FsError::ArithmeticOverflow)
+}
+
+/// Rebuild the rmap tree from its records, growing or shrinking it as needed.
+///
+/// The tree's own blocks are recorded in the tree itself, so the shape is
+/// iterated to a fixed point. Returns the encoded blocks to stage.
+#[allow(clippy::too_many_arguments)]
+fn stage_rmap(
+    state: &mut AgState,
+    free: &mut Vec<AllocRec>,
+    free_block_delta: &mut i128,
+    ag_blocks: u32,
+    block_size: usize,
+    sector_size: usize,
+    uuid: [u8; 16],
+    ag_num: u32,
+) -> FsResult<Option<xfs_rs::rmap::RmapBuildPlan>> {
+    if state.rmap.is_none() {
+        return Ok(None);
+    }
+    let mut extras = std::mem::take(&mut state.rmap_extra);
+    let mut released = Vec::new();
+    let plan = {
+        let tree = state.rmap.as_mut().ok_or(FsError::Corrupted)?;
+        for _ in 0..64 {
+            let required = RmapTree::required_block_count(tree.records.len(), block_size)?;
+            let current = tree
+                .block_count()
+                .checked_add(extras.len())
+                .ok_or(FsError::ArithmeticOverflow)?;
+            if required > current {
+                let need = required - current;
+                let mut taken = Vec::new();
+                take_free_blocks(free, need, &mut taken, ag_blocks)?;
+                if taken.len() != need {
+                    return Err(FsError::NoSpace);
+                }
+                *free_block_delta -=
+                    i128::try_from(need).map_err(|_| FsError::ArithmeticOverflow)?;
+                for block in taken {
+                    tree.add(block, 1, xfs_rs::XFS_RMAP_OWN_AG, 0)?;
+                    extras.push(block);
+                }
+                continue;
+            }
+            if required < current {
+                let block = if let Some(block) = extras.pop() {
+                    Some(block)
+                } else {
+                    let mut found = None;
+                    for level in (0..tree.level_count()).rev() {
+                        if tree.level_blocks(level).len() > 1 {
+                            found = tree.take_block(level);
+                            break;
+                        }
+                    }
+                    found
+                }
+                .ok_or(FsError::Corrupted)?;
+                tree.remove(block, 1, xfs_rs::XFS_RMAP_OWN_AG, 0)?;
+                released.push(block);
+                continue;
+            }
+            break;
+        }
+        tree.build_plan(&extras, ag_num, ag_blocks, block_size, sector_size, uuid)?
+    };
+
+    let root = plan
+        .levels
+        .last()
+        .and_then(|level| level.first())
+        .copied()
+        .ok_or(FsError::Corrupted)?;
+    state
+        .rmap
+        .as_mut()
+        .ok_or(FsError::Corrupted)?
+        .set_levels(plan.levels.clone());
+    state.rmap_extra.clear();
+    state.agf.rmap_root = root;
+    state.agf.rmap_level = u32::try_from(plan.levels.len()).map_err(|_| FsError::FileTooLarge)?;
+    state.agf.rmap_blocks = u32::try_from(plan.blocks.len()).map_err(|_| FsError::FileTooLarge)?;
+    for block in released {
+        free.push(AllocRec {
+            start_block: block,
+            block_count: 1,
+        });
+        *free_block_delta += 1;
+    }
+    canonicalize(free)?;
+    Ok(Some(plan))
 }
 
 fn canonicalize(records: &mut Vec<AllocRec>) -> FsResult<()> {
@@ -817,5 +1045,139 @@ mod tests {
             extent
         );
         assert!(FreeExtent::from_absolute_block(99, 2, 100).is_err());
+    }
+
+    struct MemoryDevice {
+        data: std::sync::Mutex<Vec<u8>>,
+    }
+
+    impl MemoryDevice {
+        fn new(size: usize) -> Arc<Self> {
+            Arc::new(Self {
+                data: std::sync::Mutex::new(vec![0u8; size]),
+            })
+        }
+    }
+
+    impl BlockDevice for MemoryDevice {
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> FsResult<usize> {
+            let data = self.data.lock().unwrap();
+            let offset = usize::try_from(offset).map_err(|_| FsError::InvalidArgument)?;
+            let len = buf.len().min(data.len().saturating_sub(offset));
+            buf[..len].copy_from_slice(&data[offset..offset + len]);
+            Ok(len)
+        }
+
+        fn write_at(&self, offset: u64, input: &[u8]) -> FsResult<usize> {
+            let mut data = self.data.lock().unwrap();
+            let offset = usize::try_from(offset).map_err(|_| FsError::InvalidArgument)?;
+            data[offset..offset + input.len()].copy_from_slice(input);
+            Ok(input.len())
+        }
+
+        fn size(&self) -> u64 {
+            self.data.lock().unwrap().len() as u64
+        }
+    }
+
+    fn test_superblock() -> Superblock {
+        let mut raw = vec![0u8; xfs_rs::XFS_SB_SIZE_V4];
+        raw[0..4].copy_from_slice(&xfs_rs::XFS_SB_MAGIC.to_be_bytes());
+        raw[4..8].copy_from_slice(&4096u32.to_be_bytes());
+        raw[8..16].copy_from_slice(&1024u64.to_be_bytes());
+        raw[0x54..0x58].copy_from_slice(&1024u32.to_be_bytes());
+        raw[0x58..0x5C].copy_from_slice(&1u32.to_be_bytes());
+        raw[0x64..0x66].copy_from_slice(&4u16.to_be_bytes());
+        raw[0x66..0x68].copy_from_slice(&512u16.to_be_bytes());
+        raw[0x68..0x6A].copy_from_slice(&256u16.to_be_bytes());
+        raw[0x6A..0x6C].copy_from_slice(&16u16.to_be_bytes());
+        raw[0x78] = 12;
+        raw[0x79] = 9;
+        raw[0x7A] = 8;
+        raw[0x7B] = 4;
+        raw[0x7C] = 10;
+        Superblock::parse(&raw).unwrap()
+    }
+
+    #[test]
+    fn allocation_and_free_update_rmap_records() {
+        use xfs_rs::rmap::RmapRec;
+
+        let tree = RmapTree::new(Vec::new(), vec![vec![50]]).unwrap();
+        let mut allocator =
+            BlockAllocator::new(MemoryDevice::new(1 << 20), test_superblock()).unwrap();
+        allocator.insert_test_ag_with_rmap(
+            0,
+            vec![AllocRec {
+                start_block: 100,
+                block_count: 10,
+            }],
+            Some(tree),
+        );
+        let owner = ExtentOwner::new(42, 7);
+        let extent = allocator.allocate_blocks(4, owner).unwrap();
+        assert_eq!(extent.ag_block, 100);
+        assert_eq!(
+            allocator.states[&0].rmap.as_ref().unwrap().records,
+            vec![RmapRec {
+                start_block: 100,
+                block_count: 4,
+                owner: 42,
+                offset: 7,
+            }]
+        );
+
+        allocator.free_blocks(extent, owner).unwrap();
+        assert!(allocator.states[&0]
+            .rmap
+            .as_ref()
+            .unwrap()
+            .records
+            .is_empty());
+        assert_eq!(
+            allocator.states[&0].free,
+            vec![AllocRec {
+                start_block: 100,
+                block_count: 10,
+            }]
+        );
+    }
+
+    #[test]
+    fn stage_rebuilds_multi_level_rmap_tree_and_agf_counters() {
+        use xfs_rs::rmap::RmapRec;
+
+        let records: Vec<RmapRec> = (0..169u32)
+            .map(|index| RmapRec {
+                start_block: index * 8,
+                block_count: 4,
+                owner: 1_000 + u64::from(index),
+                offset: u64::from(index),
+            })
+            .collect();
+        // 169 records need two leaves and a root.
+        let tree = RmapTree::new(records, vec![vec![60, 61], vec![50]]).unwrap();
+        let mut sb = test_superblock();
+        sb.ag_blocks = 4096;
+        sb.total_blocks = 4096;
+        sb.ag_block_log = 12;
+        let mut allocator = BlockAllocator::new(MemoryDevice::new(1 << 20), sb).unwrap();
+        allocator.insert_test_ag_with_rmap(
+            0,
+            vec![AllocRec {
+                start_block: 200,
+                block_count: 10,
+            }],
+            Some(tree),
+        );
+        allocator.states.get_mut(&0).unwrap().dirty = true;
+        let mut batch = WriteBatch::new();
+        allocator.stage(&mut batch).unwrap();
+
+        let state = &allocator.states[&0];
+        assert_eq!(state.agf.rmap_root, 50);
+        assert_eq!(state.agf.rmap_level, 2);
+        assert_eq!(state.agf.rmap_blocks, 3);
+        assert!(!state.dirty);
     }
 }

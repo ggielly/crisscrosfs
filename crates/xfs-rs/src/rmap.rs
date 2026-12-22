@@ -130,6 +130,22 @@ impl RmapTree {
         self.levels.iter().map(Vec::len).sum()
     }
 
+    /// Build a tree view from records and a level layout.
+    ///
+    /// Used by callers that plan a rebuild around an existing block layout;
+    /// `levels[0]` are leaves and the last level holds exactly the root.
+    pub fn new(records: Vec<RmapRec>, levels: Vec<Vec<u32>>) -> FsResult<Self> {
+        if levels.is_empty() || levels.last().is_none_or(|level| level.len() != 1) {
+            return Err(FsError::InvalidArgument);
+        }
+        for pair in records.windows(2) {
+            if pair[0].key() >= pair[1].key() {
+                return Err(FsError::Corrupted);
+            }
+        }
+        Ok(Self { records, levels })
+    }
+
     /// Rebuild every block of the tree from `records`.
     ///
     /// Returns `(AG-relative block, raw image)` pairs ordered root first, then
@@ -440,6 +456,16 @@ impl RmapTree {
     /// Number of levels in the parsed tree.
     pub fn level_count(&self) -> usize {
         self.levels.len()
+    }
+
+    /// Remove and return the last block recorded at `level`.
+    pub fn take_block(&mut self, level: usize) -> Option<u32> {
+        self.levels.get_mut(level)?.pop()
+    }
+
+    /// Replace the level layout with a planned one.
+    pub fn set_levels(&mut self, levels: Vec<Vec<u32>>) {
+        self.levels = levels;
     }
 }
 
@@ -777,6 +803,19 @@ mod tests {
             (16, 2)
         );
         assert!(tree.remove(12, 4, 7, 0).is_err());
+    }
+
+    #[test]
+    fn build_plan_keeps_an_existing_multi_level_shape() {
+        let capacity = leaf_capacity(4096).unwrap();
+        // Two leaves plus a root.
+        let tree = RmapTree {
+            records: records(capacity + 1),
+            levels: vec![vec![60, 61], vec![50]],
+        };
+        let plan = tree.build_plan(&[], 0, AG_BLOCKS, 4096, 512, UUID).unwrap();
+        assert_eq!(plan.levels, vec![vec![60, 61], vec![50]]);
+        assert_eq!(plan.blocks.len(), 3);
     }
 
     #[test]

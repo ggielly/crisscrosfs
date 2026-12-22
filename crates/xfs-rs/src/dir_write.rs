@@ -960,6 +960,63 @@ pub fn node_directory_block_counts(
     })
 }
 
+/// Logical filesystem blocks of a node-format directory, in the same order as
+/// the disk addresses accepted by [`build_node_directory`]: data blocks, root,
+/// remaining node levels (top down), LEAFN blocks, free-index blocks.
+pub fn node_directory_logical_blocks(
+    counts: &DirNodeBlocks,
+    block_size: usize,
+    is_v5: bool,
+) -> FsResult<Vec<u64>> {
+    if block_size == 0 || !block_size.is_power_of_two() {
+        return Err(FsError::InvalidArgument);
+    }
+    let capacity = leaf_node_record_capacity(block_size, is_v5)?;
+    if capacity == 0 {
+        return Err(FsError::InvalidArgument);
+    }
+    let leaf_offset = XFS_DIR2_LEAF_OFFSET / block_size as u64;
+    let free_offset = XFS_DIR2_FREE_OFFSET / block_size as u64;
+    let mut logicals = Vec::with_capacity(counts.total()?);
+    logicals.extend(0..counts.data_blocks as u64);
+    logicals.push(leaf_offset);
+    let mut next = leaf_offset
+        .checked_add(1)
+        .ok_or(FsError::ArithmeticOverflow)?;
+    let mut level_counts = Vec::new();
+    let mut current = counts.leaf_blocks;
+    loop {
+        let count = current.div_ceil(capacity);
+        level_counts.push(count);
+        if count == 1 {
+            break;
+        }
+        current = count;
+    }
+    let height = level_counts.len();
+    for level in (1..height).rev() {
+        for _ in 0..level_counts[level - 1] {
+            logicals.push(next);
+            next = next.checked_add(1).ok_or(FsError::ArithmeticOverflow)?;
+        }
+    }
+    for _ in 0..counts.leaf_blocks {
+        logicals.push(next);
+        next = next.checked_add(1).ok_or(FsError::ArithmeticOverflow)?;
+    }
+    if next > free_offset {
+        return Err(FsError::NoSpace);
+    }
+    for index in 0..counts.free_blocks {
+        logicals.push(
+            free_offset
+                .checked_add(index as u64)
+                .ok_or(FsError::ArithmeticOverflow)?,
+        );
+    }
+    Ok(logicals)
+}
+
 /// Build data blocks, LEAFN blocks, a DA node tree of any depth, and as many
 /// free-index blocks as the data blocks require.
 ///
@@ -1646,6 +1703,15 @@ mod tests {
             assert_eq!(nodes, counts.node_blocks);
             assert_eq!(leaves, counts.leaf_blocks);
             assert_eq!(frees, counts.free_blocks);
+
+            // The caller can predict the logical layout before allocating.
+            let logicals = node_directory_logical_blocks(&counts, 512, is_v5).unwrap();
+            let actual: Vec<u64> = build
+                .metadata_blocks
+                .iter()
+                .map(|(logical, _)| *logical)
+                .collect();
+            assert_eq!(actual, logicals[counts.data_blocks..]);
 
             // The root is the first block of the leaf region.
             let (root_logical, root) = &build.metadata_blocks[0];

@@ -57,6 +57,10 @@ split batch stages its own superblock counters and is independently durable.
 - REFCOUNBT is parsed at any depth, cross-checked against the AGF block count,
   and rebuilt unchanged. Its records are never mutated: any extent it tracks is
   shared or CoW-staged, and allocating or freeing it is refused.
+- The reverse-map tree records the owner and offset of every extent allocated
+  or freed, and is rebuilt at staging time with a fixed point over its own
+  blocks. AGF root, level and block counters follow the plan. This path has
+  synthetic unit tests only, because no RMAPBT image is available.
 - `InodeAllocator` keeps per-AG AGI state plus INOBT (and FINOBT) records.
   `agi_count` and `sb_icount` count the inodes that *exist* in chunks;
   `agi_freecount` and `sb_ifree` count the free ones. Allocating or freeing an
@@ -125,8 +129,9 @@ Set-Content X:\winfsp-created.txt "created through WinFsp"
 - `crates/xfs-vfs/tests/write_image.rs` runs against a disposable copy of a
   real image. The bundled fixtures are reflink-enabled: the writer accepts
   them, preserves REFCOUNBT at any depth, and refuses any extent that the
-  refcount tree tracks as shared or CoW-staged. RMAPBT images remain
-  read-only.
+  refcount tree tracks as shared or CoW-staged. RMAPBT allocation records
+  are maintained by the allocator, but no RMAPBT fixture exists to validate
+  them beyond the synthetic unit tests.
 - A real WinFsp mount on Windows has been exercised: read-only listing and
   reads, a writable mount where a file was created and read back, and a
   simulated crash (host killed) followed by a writable remount that replayed

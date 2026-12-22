@@ -89,6 +89,24 @@ pub const XFS_REFCOUNT_CRC_MAGIC: u32 = 0x5233_4643; // "R3FC"
 /// Reverse-mapping B+tree magic ("RMB3").
 pub const XFS_RMAP_CRC_MAGIC: u32 = 0x524D_4233;
 
+/// Reverse-map owner values for metadata (stored as two's-complement u64).
+pub const XFS_RMAP_OWN_NULL: u64 = (-1i64) as u64;
+pub const XFS_RMAP_OWN_UNKNOWN: u64 = (-2i64) as u64;
+pub const XFS_RMAP_OWN_FS: u64 = (-3i64) as u64;
+pub const XFS_RMAP_OWN_LOG: u64 = (-4i64) as u64;
+pub const XFS_RMAP_OWN_AG: u64 = (-5i64) as u64;
+pub const XFS_RMAP_OWN_INOBT: u64 = (-6i64) as u64;
+pub const XFS_RMAP_OWN_INODES: u64 = (-7i64) as u64;
+pub const XFS_RMAP_OWN_REFC: u64 = (-8i64) as u64;
+pub const XFS_RMAP_OWN_COW: u64 = (-9i64) as u64;
+
+/// High bits stored in an rmap record's offset field.
+pub const XFS_RMAP_OFF_ATTR_FORK: u64 = 1 << 63;
+pub const XFS_RMAP_OFF_BMBT_BLOCK: u64 = 1 << 62;
+pub const XFS_RMAP_OFF_UNWRITTEN: u64 = 1 << 61;
+/// Low bits of the offset field that hold the file block offset.
+pub const XFS_RMAP_OFF_MASK: u64 = (1 << 54) - 1;
+
 // ─── Sizes ────────────────────────────────────────────────────────────────
 
 /// Minimum superblock size (v4).
