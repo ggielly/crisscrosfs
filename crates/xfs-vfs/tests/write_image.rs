@@ -598,6 +598,16 @@ fn filesystem_full_error_leaves_the_mount_usable() {
     assert_eq!(info.1.size, 10);
     assert_eq!(read_all(&fs, created.ino, 10), b"after full");
     fs.shutdown().unwrap();
+    drop(fs);
+
+    // A writable reopen cross-checks the AGI/INOBT and BNO/CNT counters that
+    // the failed allocation and the later free left behind.
+    let reopened =
+        XfsVfs::with_options(Arc::new(FileDevice::open(temp.path()).unwrap()), false).unwrap();
+    reopened
+        .create_file(reopened.root_inode(), "after-full.txt", 0o644)
+        .unwrap();
+    reopened.shutdown().unwrap();
 }
 
 #[test]

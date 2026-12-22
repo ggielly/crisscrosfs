@@ -117,6 +117,38 @@ fn assert_zeroes(data: &[u8], range: std::ops::Range<usize>, context: &str) {
 }
 
 #[test]
+fn case_insensitive_lookup_finds_unique_names_and_rejects_ambiguity() {
+    let Some(path) = fixture_path() else {
+        return;
+    };
+    let device = Arc::new(FileDevice::open(&path).expect("open test image"));
+    let fs = XfsVfs::read_only(device).expect("parse XFS superblock");
+    let root = fs.root_inode();
+
+    assert!(!fs.is_case_insensitive_lookup());
+    assert!(matches!(
+        fs.lookup(root, "HELLO.TXT"),
+        Err(FsError::NotFound)
+    ));
+
+    fs.set_case_insensitive_lookup(true);
+    assert!(fs.is_case_insensitive_lookup());
+    assert_eq!(resolve(&fs, "/HELLO.TXT"), resolve(&fs, "/hello.txt"));
+    // Case.txt and case.txt both exist: every spelling is ambiguous and
+    // fails closed instead of picking one.
+    for spelling in ["CASE.TXT", "Case.txt", "case.txt"] {
+        assert!(matches!(
+            fs.lookup(root, spelling),
+            Err(FsError::AlreadyExists)
+        ));
+    }
+
+    fs.set_case_insensitive_lookup(false);
+    assert!(!fs.is_case_insensitive_lookup());
+    assert_ne!(resolve(&fs, "/Case.txt"), resolve(&fs, "/case.txt"));
+}
+
+#[test]
 fn real_image_known_contents_and_directory_formats() {
     let Some(path) = fixture_path() else {
         eprintln!(
