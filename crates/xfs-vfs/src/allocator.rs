@@ -474,6 +474,41 @@ impl BlockAllocator {
         Ok(())
     }
 
+    /// Install an in-memory AG state for unit tests that do not want to build
+    /// a complete on-disk allocation group.
+    #[cfg(test)]
+    pub(crate) fn insert_test_ag(&mut self, ag: u32, free: Vec<AllocRec>) {
+        let mut raw = vec![0u8; 512];
+        raw[0..4].copy_from_slice(&xfs_rs::constants::XFS_AGF_MAGIC.to_be_bytes());
+        raw[4..8].copy_from_slice(&1u32.to_be_bytes());
+        raw[8..12].copy_from_slice(&ag.to_be_bytes());
+        raw[12..16].copy_from_slice(&self.sb.ag_blocks.to_be_bytes());
+        raw[16..20].copy_from_slice(&100u32.to_be_bytes());
+        raw[20..24].copy_from_slice(&101u32.to_be_bytes());
+        raw[28..32].copy_from_slice(&1u32.to_be_bytes());
+        raw[32..36].copy_from_slice(&1u32.to_be_bytes());
+        let agf = AgFreeHeader::parse(&raw).expect("valid test AGF");
+        self.states.insert(
+            ag,
+            AgState {
+                agf,
+                bno: ShortBtreeSnapshot {
+                    records: Vec::new(),
+                    blocks: vec![100],
+                    root_level: 0,
+                },
+                cnt: ShortBtreeSnapshot {
+                    records: Vec::new(),
+                    blocks: vec![101],
+                    root_level: 0,
+                },
+                free,
+                refcount: None,
+                dirty: false,
+            },
+        );
+    }
+
     fn load_ag(&mut self, ag_num: u32) -> FsResult<&mut AgState> {
         if !self.states.contains_key(&ag_num) {
             let agf_offset = self.ag_header_offset(ag_num, 1)?;

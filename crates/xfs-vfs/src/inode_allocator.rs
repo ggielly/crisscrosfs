@@ -21,7 +21,7 @@ use xfs_rs::{
 };
 
 use crate::{
-    allocator::BlockAllocator,
+    allocator::{BlockAllocator, FreeExtent},
     io::{read_exact_at, write_exact_at, ClosureBlockReader},
     transaction::{MetadataKind, WriteBatch},
 };
@@ -93,13 +93,15 @@ struct AgState {
     ibt_records: Vec<InodeRecord>,
     fibt: Option<ShortBtreeSnapshot>,
     fibt_records: Vec<InodeRecord>,
+    /// Blocks allocated in this transaction to grow INOBT.
+    ibt_extra: Vec<u32>,
+    /// Blocks allocated in this transaction to grow FINOBT.
+    fibt_extra: Vec<u32>,
     dirty: bool,
 }
 
-/// Allocates and frees inodes in already-existing inode chunks.
-///
-/// New physical chunk allocation is intentionally rejected until cluster
-/// geometry and inode initialization are implemented.
+/// Allocates and frees inodes, creating inode chunks when the existing ones
+/// are full.
 pub struct InodeAllocator {
     device: Arc<dyn BlockDevice>,
     sb: Superblock,
@@ -272,8 +274,9 @@ impl InodeAllocator {
         Ok(self.blocks_per_chunk()?.max(self.sb.inode_align))
     }
 
-    /// Add one 64-inode chunk to the first allocation group that has both
-    /// free space and room in its inode B+trees.
+    /// Add one 64-inode chunk to the first allocation group that has free
+    /// space, growing its inode B+trees when the new record does not fit in
+    /// the existing leaf.
     fn allocate_new_chunk(&mut self, allocator: &mut BlockAllocator) -> FsResult<()> {
         let blocks = self.blocks_per_chunk()?;
         let alignment = self.chunk_alignment()?;
@@ -281,54 +284,122 @@ impl InodeAllocator {
         let is_v5 = self.sb.is_v5();
         let sparse = self.sb.has_sparse_inodes();
         for ag in 0..self.sb.ag_count {
-            {
+            let (ibt_needed, fibt_needed) = {
                 let state = self.load_ag(ag)?;
+                // An empty tree has no root to grow from.
+                if state.ibt.blocks.is_empty() {
+                    continue;
+                }
                 let ibt_required = required_block_count(
                     ShortBtreeKind::Inode,
                     state.ibt_records.len() + 1,
                     block_size,
                     is_v5,
                 )?;
-                if ibt_required > state.ibt.blocks.len() {
-                    continue;
-                }
-                if state.fibt.is_some() {
-                    let fibt_required = required_block_count(
-                        ShortBtreeKind::FreeInode,
-                        state.fibt_records.len() + 1,
-                        block_size,
-                        is_v5,
-                    )?;
-                    if fibt_required
-                        > state
-                            .fibt
-                            .as_ref()
-                            .map(|snapshot| snapshot.blocks.len())
-                            .unwrap_or(0)
-                    {
-                        continue;
+                let ibt_needed = ibt_required.saturating_sub(state.ibt.blocks.len());
+                let fibt_needed = match &state.fibt {
+                    None => 0,
+                    Some(snapshot) => {
+                        if snapshot.blocks.is_empty() {
+                            continue;
+                        }
+                        let fibt_required = required_block_count(
+                            ShortBtreeKind::FreeInode,
+                            state.fibt_records.len() + 1,
+                            block_size,
+                            is_v5,
+                        )?;
+                        fibt_required.saturating_sub(snapshot.blocks.len())
                     }
-                }
-            }
+                };
+                (ibt_needed, fibt_needed)
+            };
             let allocation = match allocator.allocate_blocks_aligned_in_ag(ag, blocks, alignment) {
                 Ok(allocation) => allocation,
                 Err(FsError::NoSpace) => continue,
                 Err(error) => return Err(error),
+            };
+            let ibt_extra = match Self::allocate_extra_blocks(allocator, ag, ibt_needed) {
+                Ok(extra) => extra,
+                Err(FsError::NoSpace) => {
+                    let _ = allocator.free_blocks(allocation);
+                    continue;
+                }
+                Err(error) => {
+                    let _ = allocator.free_blocks(allocation);
+                    return Err(error);
+                }
+            };
+            let fibt_extra = match Self::allocate_extra_blocks(allocator, ag, fibt_needed) {
+                Ok(extra) => extra,
+                Err(error) => {
+                    Self::release_blocks(allocator, allocation, &ibt_extra);
+                    if matches!(error, FsError::NoSpace) {
+                        continue;
+                    }
+                    return Err(error);
+                }
             };
             let start_block = allocation.ag_block;
             self.initialize_inode_chunk(ag, start_block)?;
             let ag_ino = start_block
                 .checked_shl(u32::from(self.sb.inode_per_block_log))
                 .ok_or(FsError::ArithmeticOverflow)?;
-            self.register_new_chunk(ag, ag_ino, sparse)?;
+            self.register_new_chunk(ag, ag_ino, sparse, ibt_extra, fibt_extra)?;
             return Ok(());
         }
         Err(FsError::NoSpace)
     }
 
+    /// Allocate `count` single blocks for a B+tree in one AG, releasing the
+    /// partial allocation if one fails.
+    fn allocate_extra_blocks(
+        allocator: &mut BlockAllocator,
+        ag: u32,
+        count: usize,
+    ) -> FsResult<Vec<u32>> {
+        let mut blocks = Vec::with_capacity(count);
+        for _ in 0..count {
+            match allocator.allocate_blocks_aligned_in_ag(ag, 1, 1) {
+                Ok(extent) => blocks.push(extent.ag_block),
+                Err(error) => {
+                    for block in blocks.drain(..) {
+                        let _ = allocator.free_blocks(FreeExtent {
+                            ag_num: ag,
+                            ag_block: block,
+                            block_count: 1,
+                        });
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        Ok(blocks)
+    }
+
+    fn release_blocks(allocator: &mut BlockAllocator, chunk: FreeExtent, extras: &[u32]) {
+        for &block in extras {
+            let _ = allocator.free_blocks(FreeExtent {
+                ag_num: chunk.ag_num,
+                ag_block: block,
+                block_count: 1,
+            });
+        }
+        let _ = allocator.free_blocks(chunk);
+    }
+
     /// Link an already-initialized chunk into the AGI and the inode B+trees.
-    fn register_new_chunk(&mut self, ag: u32, ag_ino: u32, sparse: bool) -> FsResult<()> {
+    fn register_new_chunk(
+        &mut self,
+        ag: u32,
+        ag_ino: u32,
+        sparse: bool,
+        ibt_extra: Vec<u32>,
+        fibt_extra: Vec<u32>,
+    ) -> FsResult<()> {
         let state = self.load_ag(ag)?;
+        state.ibt_extra.extend(ibt_extra);
+        state.fibt_extra.extend(fibt_extra);
         let record = Self::new_chunk_record(ag_ino, sparse)?;
         let position = state
             .ibt_records
@@ -622,23 +693,37 @@ impl InodeAllocator {
                 state.agi.inode_root,
                 ag,
             )?;
+            let fibt_records: Vec<Vec<u8>> = state
+                .fibt_records
+                .iter()
+                .map(InodeRecord::to_bytes)
+                .collect();
             let fibt_plan = if state.fibt.is_some() {
-                let records: Vec<Vec<u8>> = state
-                    .fibt_records
-                    .iter()
-                    .map(InodeRecord::to_bytes)
-                    .collect();
                 Some(Self::plan_inode_tree(
                     &sb,
                     state,
                     ShortBtreeKind::FreeInode,
-                    &records,
+                    &fibt_records,
                     state.agi.free_inode_root,
                     ag,
                 )?)
             } else {
                 None
             };
+
+            // Keep the persistent snapshot in sync with the blocks just
+            // planned: otherwise a later transaction replans from the old
+            // shape and either reuses or leaks the grown tree blocks.
+            state.ibt.records = ibt_records;
+            state.ibt.blocks = ibt_plan.blocks.clone();
+            state.ibt.root_level = ibt_plan.root_level;
+            state.ibt_extra.clear();
+            if let (Some(snapshot), Some(plan)) = (&mut state.fibt, &fibt_plan) {
+                snapshot.records = fibt_records;
+                snapshot.blocks = plan.blocks.clone();
+                snapshot.root_level = plan.root_level;
+            }
+            state.fibt_extra.clear();
 
             state.agi.inode_level = u32::from(ibt_plan.root_level) + 1;
             if let Some(plan) = &fibt_plan {
@@ -693,25 +778,28 @@ impl InodeAllocator {
         root: u32,
         ag: u32,
     ) -> FsResult<xfs_rs::ShortBtreeBuildPlan> {
-        let existing = match kind {
-            ShortBtreeKind::Inode => &state.ibt.blocks,
-            ShortBtreeKind::FreeInode => state
-                .fibt
-                .as_ref()
-                .map(|snapshot| &snapshot.blocks)
-                .ok_or(FsError::Corrupted)?,
+        let (existing, extra) = match kind {
+            ShortBtreeKind::Inode => (&state.ibt.blocks, &state.ibt_extra),
+            ShortBtreeKind::FreeInode => (
+                state
+                    .fibt
+                    .as_ref()
+                    .map(|snapshot| &snapshot.blocks)
+                    .ok_or(FsError::Corrupted)?,
+                &state.fibt_extra,
+            ),
             _ => return Err(FsError::InvalidArgument),
         };
         let required =
             required_block_count(kind, records.len(), sb.block_size as usize, sb.is_v5())?;
-        if required != existing.len() {
-            return Err(FsError::NotSupported);
+        if required > existing.len() + extra.len() {
+            return Err(FsError::Corrupted);
         }
         plan_short_btree(
             kind,
             records,
             existing,
-            &[],
+            extra,
             root,
             ag,
             sb.ag_blocks,
@@ -817,6 +905,8 @@ impl InodeAllocator {
                     ibt_records,
                     fibt,
                     fibt_records,
+                    ibt_extra: Vec::new(),
+                    fibt_extra: Vec::new(),
                     dirty: false,
                 },
             );
@@ -955,6 +1045,8 @@ mod tests {
                 ibt_records: Vec::new(),
                 fibt: None,
                 fibt_records: Vec::new(),
+                ibt_extra: Vec::new(),
+                fibt_extra: Vec::new(),
                 dirty: false,
             },
         );
@@ -1050,6 +1142,105 @@ mod tests {
     }
 
     #[test]
+    fn inode_btree_grows_when_a_chunk_crosses_leaf_capacity() -> FsResult<()> {
+        let block_size = 4096usize;
+        // Find the largest record count that still fits in one leaf.
+        let mut full_leaf = 1u32;
+        while required_block_count(
+            ShortBtreeKind::Inode,
+            full_leaf as usize + 1,
+            block_size,
+            false,
+        )? <= 1
+        {
+            full_leaf += 1;
+        }
+
+        // A larger AG keeps the synthetic chunk numbers above the filler
+        // records and inside the AG's inode space.
+        let mut sb = test_superblock();
+        sb.ag_blocks = 4096;
+        sb.total_blocks = 4096;
+        sb.ag_block_log = 12;
+        let device = MemoryDevice::new(1 << 24);
+        let mut allocator = InodeAllocator::new(device, sb.clone()).unwrap();
+        allocator.states.insert(
+            0,
+            AgState {
+                agi: test_agi(),
+                ibt: ShortBtreeSnapshot {
+                    records: Vec::new(),
+                    blocks: vec![8],
+                    root_level: 0,
+                },
+                ibt_records: (0..full_leaf)
+                    .map(|index| {
+                        InodeRecord::Full(InodeBtreeRec {
+                            start_ino: index * 64,
+                            free_count: 0,
+                            free_bitmap: 0,
+                        })
+                    })
+                    .collect(),
+                fibt: None,
+                fibt_records: Vec::new(),
+                ibt_extra: Vec::new(),
+                fibt_extra: Vec::new(),
+                dirty: false,
+            },
+        );
+        allocator.states.get_mut(&0).unwrap().agi.inode_root = 8;
+        allocator.states.get_mut(&0).unwrap().agi.inode_level = 1;
+        allocator.states.get_mut(&0).unwrap().agi.inode_count = full_leaf * 64;
+        allocator.states.get_mut(&0).unwrap().agi.free_inode_count = 0;
+
+        let mut blocks = BlockAllocator::new(Arc::new(NoIoDevice), sb).unwrap();
+        blocks.insert_test_ag(
+            0,
+            vec![xfs_rs::freespace::AllocRec {
+                start_block: 3500,
+                block_count: 64,
+            }],
+        );
+        allocator.allocate_new_chunk(&mut blocks).unwrap();
+
+        {
+            let state = &allocator.states[&0];
+            // 4-block chunk at 3500, then the two INOBT blocks needed once
+            // the record no longer fits in a single leaf (a second leaf and
+            // the root that points at both).
+            assert_eq!(state.ibt_records.len(), full_leaf as usize + 1);
+            assert_eq!(state.ibt_extra, vec![3504, 3505]);
+            assert_eq!(state.agi.free_inode_count, XFS_INODES_PER_CHUNK);
+        }
+        assert_eq!(
+            allocator.free_inode_delta(),
+            i128::from(XFS_INODES_PER_CHUNK)
+        );
+        assert_eq!(
+            allocator.inode_count_delta(),
+            i128::from(XFS_INODES_PER_CHUNK)
+        );
+
+        let mut batch = WriteBatch::new();
+        allocator.stage(&mut batch).unwrap();
+        let state = &allocator.states[&0];
+        // The snapshot now describes the grown tree, so the next transaction
+        // plans from it instead of leaking the new block.
+        assert_eq!(state.ibt.blocks, vec![8, 3504, 3505]);
+        assert_eq!(state.ibt.root_level, 1);
+        assert!(state.ibt_extra.is_empty());
+        assert_eq!(state.agi.inode_level, 2);
+
+        // The first inode of the new chunk is allocatable.
+        let ino = allocator
+            .allocate_inode(&mut blocks, false)
+            .expect("new chunk provides free inodes");
+        assert_eq!(ino, 3500u64 << 4);
+        Ok(())
+    }
+
+    #[test]
     fn chunk_geometry_follows_inode_size() {
         let mut sb = test_superblock();
         // 256-byte inodes, 16 per 4 KiB block: four blocks per 64-inode chunk.
@@ -1123,7 +1314,9 @@ mod tests {
     #[test]
     fn registering_a_new_chunk_makes_its_inodes_allocatable() {
         let mut allocator = allocator_with_empty_ag();
-        allocator.register_new_chunk(0, 1024, false).unwrap();
+        allocator
+            .register_new_chunk(0, 1024, false, Vec::new(), Vec::new())
+            .unwrap();
         {
             let state = &allocator.states[&0];
             assert_eq!(state.agi.inode_count, XFS_INODES_PER_CHUNK);

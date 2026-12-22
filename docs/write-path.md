@@ -66,8 +66,10 @@ split batch stages its own superblock counters and is independently durable.
   linking transaction commits those blocks are still free, so a crash can
   only leave inode bytes in free space. This also keeps a whole chunk out of
   the 32 KiB log record.
-- Chunk creation is skipped for an AG whose INOBT/FINOBT cannot hold the new
-  record without growing; growing the inode B+trees is not implemented.
+- Chunk creation grows the INOBT/FINOBT with extra blocks from the same AG
+  when the new record no longer fits in a leaf; the AGI tree level and block
+  counts are updated in the same transaction. Surplus tree blocks left by a
+  shrinking tree are not freed yet.
 
 ## Log and recovery
 
