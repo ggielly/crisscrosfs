@@ -44,7 +44,10 @@ metadata write lock and the per-inode lock, then:
    refuses further writes; remount recovery replays the durable record.
 
 Data blocks are written before the committing record and restored from
-`data_rollback` if preparation fails before the record is durable.
+`data_rollback` if preparation fails before the record is durable. A grouped
+flush of many dirty inodes is split into several records once its approximate
+payload reaches 16 KiB, so each record stays inside the 32 KiB limit; every
+split batch stages its own superblock counters and is independently durable.
 
 ## Allocator accounting
 

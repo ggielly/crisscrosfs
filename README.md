@@ -84,7 +84,7 @@ The writer fails closed rather than silently producing incomplete metadata:
 - Realtime or quota-enabled filesystems and RMAP-backed allocation groups are rejected.
 - REFCOUNBT is validated as a single leaf; shared and CoW staging extents are rejected, and refcount records are not mutated.
 - Directory rebuilding supports one LEAF1 or one DA-node level with one free-index block. Larger node trees fail with `NotSupported`.
-- A group of transactions must fit in one 32 KiB log record; multi-record continuation is not implemented. Records wrap to the beginning of the log with a new cycle number when they do not fit.
+- One transaction (for example one inode's metadata) must fit in one 32 KiB log record; multi-record continuation is not implemented. A grouped flush of many dirty inodes is split into several records, and records wrap to the beginning of the log with a new cycle number when they do not fit.
 - WinFsp read/write/readdir callbacks return asynchronously, but the VFS interface itself remains synchronous and executes on a bounded worker pool. Disk completion uses IOCP; IoRing and fully async VFS traits are not implemented.
 - Pending async read/write callbacks use owned buffers for request-lifetime safety, so they add one copy compared with the synchronous fast path.
 - Dirty data is capped at 4 MiB per file and 16 MiB globally. A file with pending data flushes it when it hits its cap; under heavy parallel writes, a write can still fail with out-of-memory while other files hold the global budget, and succeeds once those writes are flushed (`flush_file`, `sync`, or unmount).

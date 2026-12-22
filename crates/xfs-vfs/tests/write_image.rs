@@ -1062,6 +1062,10 @@ fn unclean_unmount_is_reported_until_the_log_is_closed_cleanly() {
         replayed.unclean_unmount(),
         "a writable mount must report that it replayed the log"
     );
+    assert!(
+        replayed.resolve_path("/dirty-marker.txt").is_ok(),
+        "replay must restore the committed directory entry"
+    );
     replayed.shutdown().unwrap();
     drop(replayed);
 

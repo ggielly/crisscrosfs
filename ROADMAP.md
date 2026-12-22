@@ -77,7 +77,7 @@ The writer fails closed for these cases:
 - Realtime or quota-enabled filesystems and RMAP-backed allocation groups.
 - REFCOUNBT mutation, including shared-refcount and CoW staging extents.
 - Directory node trees requiring more than one DA-node level or more than one free-index block.
-- Transactions larger than one 32 KiB log record.
+- A single transaction larger than one 32 KiB log record (grouped flushes are split into several records).
 - Log wrap/checkpointing and multi-record continuation.
 - Extended-attribute mutation.
 - Physical-device writes and service auto-mount writes.
