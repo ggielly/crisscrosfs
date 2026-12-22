@@ -1,6 +1,6 @@
 # CrissCrossFS Implementation Roadmap
 
-> **Version**: 6.1
+> **Version**: 6.2
 > **Last Updated**: 2026-12-22
 > **Overall Status**: 🚧 Experimental read/write image support
 
@@ -60,12 +60,16 @@ fs-abstraction → xfs-rs → xfs-vfs → fs-winfsp-glue
 - [x] Local → extents conversion, including inline-size extension
 - [x] Partial unwritten-extent conversion without exposing stale blocks
 - [x] File, directory, and inline-symlink creation
-- [x] Hard links, unlink, rename/replacement, and cross-directory moves
+- [x] Hard links, unlink, rename/replacement, `RENAME_EXCHANGE`, and cross-directory moves
+- [x] Raw-byte name handling: the writer stores original XFS names while Windows sees the reversible presentation encoding
+- [x] POSIX unlink-through-handle: pinned inodes stay readable until the final close, then are reclaimed through the AGI unlinked list
 - [x] Shortform and single-block directory mutation
 - [x] Block → single-leaf conversion
 - [x] Bounded single-level LEAFN/DA-node directory rebuilding
 - [x] Attribute-fork preservation during inode serialization
-- [x] Disposable real-image write regression and clean read-only reopen
+- [x] Disposable real-image write regression and clean read-only reopen (the RMAPBT bit is cleared in the disposable copy so the suite runs on the bundled fixture)
+- [x] Writable reopen cross-checks AGI/INOBT/FINOBT counters and BNO/CNT free space
+- [x] Filesystem-full failure, inode-chunk growth, DA-node directory growth, and attribute-fork preservation regressions
 - [x] WinFsp policy permits writable regular image files only
 - [x] Physical disks, partitions, and Windows volume paths remain read-only
 

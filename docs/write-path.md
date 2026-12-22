@@ -97,3 +97,6 @@ comparison.
 - Still required before release: `xfs_repair -n` after the write suite, a Linux
   mount/verify/unmount round trip, a real WinFsp writable mount, and crash
   injection between log force and metadata apply.
+- The current Windows workspace cannot run those: there is no Linux host or
+  WSL distribution, and the WinFsp kernel driver service is not installed.
+  They must be run on a machine where those are available.
