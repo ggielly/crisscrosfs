@@ -16,7 +16,7 @@ CrissCrossFS is an experimental XFS filesystem driver for Windows, written in Ru
 - BNO/CNT and INOBT/FINOBT allocation, including inode-chunk creation and removal
 - Local/extent/B+tree file writes, sparse holes, truncate, and timestamps
 - File/directory/symlink creation, hard links, unlink, rename and exchange
-- Shortform, block, single-leaf, and bounded single-level node directories
+- Shortform, block, single-leaf, and multi-level DA-node directories with multiple free-index blocks
 - Physical disk, partition, volume, and image-file sources
 - WinFsp mount/unmount lifecycle and clean shutdown records
 - Property-based parser tests, real-image write regressions, and libFuzzer targets
@@ -83,7 +83,6 @@ The writer fails closed rather than silently producing incomplete metadata:
 - New inode chunks may grow the INOBT/FINOBT by allocating additional tree blocks from the same allocation group; surplus tree blocks are returned to free space when the tree shrinks. The chunk's inode images are written and flushed before the transaction that links them commits, so a crash before that commit leaves inode bytes only in still-free space.
 - Realtime or quota-enabled filesystems and RMAP-backed allocation groups are rejected.
 - REFCOUNBT is validated as a single leaf; shared and CoW staging extents are rejected, and refcount records are not mutated.
-- Directory rebuilding supports one LEAF1 or one DA-node level with one free-index block. Larger node trees fail with `NotSupported`.
 - One transaction (for example one inode's metadata) must fit in one 32 KiB log record; multi-record continuation is not implemented. A grouped flush of many dirty inodes is split into several records, and records wrap to the beginning of the log with a new cycle number when they do not fit.
 - WinFsp read/write/readdir callbacks return asynchronously, but the VFS interface itself remains synchronous and executes on a bounded worker pool. Disk completion uses IOCP; IoRing and fully async VFS traits are not implemented.
 - Pending async read/write callbacks use owned buffers for request-lifetime safety, so they add one copy compared with the synchronous fast path.

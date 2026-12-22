@@ -1,6 +1,6 @@
 # CrissCrossFS Implementation Roadmap
 
-> **Version**: 6.2
+> **Version**: 6.3
 > **Last Updated**: 2026-12-22
 > **Overall Status**: 🚧 Experimental read/write image support
 
@@ -68,7 +68,7 @@ fs-abstraction → xfs-rs → xfs-vfs → fs-winfsp-glue
 - [x] POSIX unlink-through-handle: pinned inodes stay readable until the final close, then are reclaimed through the AGI unlinked list
 - [x] Shortform and single-block directory mutation
 - [x] Block → single-leaf conversion
-- [x] Bounded single-level LEAFN/DA-node directory rebuilding
+- [x] Multi-level LEAFN/DA-node directory rebuilding with multiple free-index blocks
 - [x] Attribute-fork preservation during inode serialization
 - [x] Disposable real-image write regression and clean read-only reopen (the RMAPBT bit is cleared in the disposable copy so the suite runs on the bundled fixture)
 - [x] Writable reopen cross-checks AGI/INOBT/FINOBT counters and BNO/CNT free space
@@ -83,7 +83,6 @@ The writer fails closed for these cases:
 - New chunks are unavailable on allocation groups whose free space cannot satisfy the chunk alignment.
 - Realtime or quota-enabled filesystems and RMAP-backed allocation groups.
 - REFCOUNBT mutation, including shared-refcount and CoW staging extents.
-- Directory node trees requiring more than one DA-node level or more than one free-index block.
 - A single transaction larger than one 32 KiB log record (grouped flushes are split into several records).
 - Log wrap/checkpointing and multi-record continuation.
 - Extended-attribute mutation.
@@ -129,7 +128,7 @@ The writer fails closed for these cases:
 
 1. Add integration coverage for new inode-chunk allocation on a writable image (geometry, records, initialization, and AGI/superblock accounting are unit-tested).
 2. Implement RMAP updates or retain explicit rejection.
-3. Generalize REFCOUNBT and directory node-tree rebuilding beyond one level.
+3. Generalize REFCOUNBT beyond a single leaf (directory node trees are now multi-level).
 4. Implement log wrap/checkpointing and multi-record transactions.
 5. Add attribute-fork mutation only with complete local/remote attribute codecs.
 

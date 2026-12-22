@@ -22,7 +22,7 @@ use xfs_rs::{
         build_node_directory,
         leaf1_record_capacity,
         leaf_directory_data_block_count,
-        leaf_node_record_capacity,
+        node_directory_block_counts,
         parse_block_directory,
         remove_block_directory_entry,
         remove_shortform_entry,
@@ -1896,7 +1896,6 @@ impl WriteContext<'_> {
             self.superblock.has_ftype(),
         )?;
         let leaf_offset = (1u64 << 35) / block_size_u64;
-        let free_offset = (1u64 << 36) / block_size_u64;
         let all_count = entries
             .len()
             .checked_add(2)
@@ -1940,18 +1939,15 @@ impl WriteContext<'_> {
                     vec![leaf_offset],
                 )
             } else {
-                let leaf_capacity = leaf_node_record_capacity(block_size, self.superblock.is_v5())?;
-                if leaf_capacity == 0 {
-                    return Err(FsError::NotSupported);
-                }
-                let leaf_count = all_count
-                    .checked_add(leaf_capacity - 1)
-                    .ok_or(FsError::ArithmeticOverflow)?
-                    / leaf_capacity;
-                let total = data_count
-                    .checked_add(leaf_count)
-                    .and_then(|value| value.checked_add(2))
-                    .ok_or(FsError::ArithmeticOverflow)?;
+                let counts = node_directory_block_counts(
+                    &entries,
+                    ino,
+                    parent,
+                    block_size,
+                    self.superblock.is_v5(),
+                    self.superblock.has_ftype(),
+                )?;
+                let total = counts.total()?;
                 let mut new_blocks = Vec::with_capacity(total);
                 for _ in 0..total {
                     new_blocks.push(
@@ -1975,13 +1971,12 @@ impl WriteContext<'_> {
                     &addresses,
                     0,
                 )?;
-                let mut metadata_blocks = build.leaf_blocks;
-                metadata_blocks.push(build.root_block);
-                metadata_blocks.push(build.free_block);
-                let mut metadata_offsets = Vec::with_capacity(metadata_blocks.len());
-                metadata_offsets.extend((1..=leaf_count).map(|index| leaf_offset + index as u64));
-                metadata_offsets.push(leaf_offset);
-                metadata_offsets.push(free_offset);
+                let mut metadata_blocks = Vec::with_capacity(build.metadata_blocks.len());
+                let mut metadata_offsets = Vec::with_capacity(build.metadata_blocks.len());
+                for (logical, raw) in build.metadata_blocks {
+                    metadata_offsets.push(logical);
+                    metadata_blocks.push(raw);
+                }
                 (
                     total,
                     new_blocks,

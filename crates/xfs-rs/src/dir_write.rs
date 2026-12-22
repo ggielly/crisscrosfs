@@ -841,9 +841,8 @@ pub fn leaf1_record_capacity(
 #[derive(Debug, Clone)]
 pub struct DirNodeBuild {
     pub data_blocks: Vec<Vec<u8>>,
-    pub leaf_blocks: Vec<Vec<u8>>,
-    pub root_block: Vec<u8>,
-    pub free_block: Vec<u8>,
+    /// Metadata blocks in logical order, paired with their logical block.
+    pub metadata_blocks: Vec<(u64, Vec<u8>)>,
     pub best_free: Vec<u16>,
 }
 
@@ -875,10 +874,98 @@ fn write_dir3_block_identification(
     raw[40..48].copy_from_slice(&owner.to_be_bytes());
 }
 
-/// Build data blocks, LEAFN blocks, a DA node root, and one free-index block.
+/// Block counts for a node-format directory rebuild.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirNodeBlocks {
+    pub data_blocks: usize,
+    pub leaf_blocks: usize,
+    /// DA node blocks including the root.
+    pub node_blocks: usize,
+    pub free_blocks: usize,
+}
+
+impl DirNodeBlocks {
+    pub fn total(&self) -> FsResult<usize> {
+        self.data_blocks
+            .checked_add(self.leaf_blocks)
+            .and_then(|value| value.checked_add(self.node_blocks))
+            .and_then(|value| value.checked_add(self.free_blocks))
+            .ok_or(FsError::ArithmeticOverflow)
+    }
+}
+
+/// Maximum number of data blocks covered by one free-index block.
 ///
-/// `disk_addresses` is ordered as data blocks, leaf blocks, root node, free
-/// index. The layout supports one DA-node level and one free-index block.
+/// The kernel maps data block `db` to free block `db / capacity`, so this
+/// value must match its formula exactly: the header size is the C struct size
+/// (64 bytes for v5, 16 for v4) and the entries are 16-bit best-free counts.
+fn free_index_capacity(block_size: usize, is_v5: bool) -> usize {
+    let header_size = if is_v5 { 64 } else { 16 };
+    block_size.saturating_sub(header_size) / 2
+}
+
+/// Number of DA node blocks (the root included) for `leaf_blocks` children.
+fn da_node_block_count(leaf_blocks: usize, capacity: usize) -> FsResult<usize> {
+    if capacity == 0 {
+        return Err(FsError::InvalidArgument);
+    }
+    let mut total = 0usize;
+    let mut current = leaf_blocks;
+    loop {
+        let count = current.div_ceil(capacity);
+        total = total
+            .checked_add(count)
+            .ok_or(FsError::ArithmeticOverflow)?;
+        if count == 1 {
+            return Ok(total);
+        }
+        current = count;
+    }
+}
+
+/// Compute the block counts of a node-format directory.
+pub fn node_directory_block_counts(
+    entries: &[NewDirEntry],
+    owner: u64,
+    parent: u64,
+    block_size: usize,
+    is_v5: bool,
+    has_ftype: bool,
+) -> FsResult<DirNodeBlocks> {
+    if !(512..=65_536).contains(&block_size) || !block_size.is_power_of_two() {
+        return Err(FsError::InvalidArgument);
+    }
+    let data_blocks =
+        leaf_directory_data_block_count(entries, owner, parent, block_size, is_v5, has_ftype)?;
+    let capacity = leaf_node_record_capacity(block_size, is_v5)?;
+    if capacity == 0 {
+        return Err(FsError::InvalidArgument);
+    }
+    let entries_with_dots = entries
+        .len()
+        .checked_add(2)
+        .ok_or(FsError::ArithmeticOverflow)?;
+    let leaf_blocks = entries_with_dots.div_ceil(capacity);
+    let free_capacity = free_index_capacity(block_size, is_v5);
+    if free_capacity == 0 {
+        return Err(FsError::InvalidArgument);
+    }
+    let free_blocks = data_blocks.div_ceil(free_capacity);
+    let node_blocks = da_node_block_count(leaf_blocks, capacity)?;
+    Ok(DirNodeBlocks {
+        data_blocks,
+        leaf_blocks,
+        node_blocks,
+        free_blocks,
+    })
+}
+
+/// Build data blocks, LEAFN blocks, a DA node tree of any depth, and as many
+/// free-index blocks as the data blocks require.
+///
+/// `disk_addresses` supplies one 512-byte disk address per block, ordered as
+/// data blocks, the root node, the remaining node blocks (level `height-1`
+/// down to 1), LEAFN blocks and finally free-index blocks.
 #[allow(clippy::too_many_arguments)]
 pub fn build_node_directory(
     entries: &[NewDirEntry],
@@ -891,41 +978,82 @@ pub fn build_node_directory(
     disk_addresses: &[u64],
     lsn: u64,
 ) -> FsResult<DirNodeBuild> {
-    if !(512..=65_536).contains(&block_size) || !block_size.is_power_of_two() {
+    let counts = node_directory_block_counts(entries, owner, parent, block_size, is_v5, has_ftype)?;
+    if disk_addresses.len() != counts.total()? {
         return Err(FsError::InvalidArgument);
     }
+    let capacity = leaf_node_record_capacity(block_size, is_v5)?;
+    let leaf_offset = XFS_DIR2_LEAF_OFFSET / block_size as u64;
+    let free_offset = XFS_DIR2_FREE_OFFSET / block_size as u64;
+
+    // Split the address list by role.
+    let mut cursor = 0usize;
+    let data_addresses = &disk_addresses[..counts.data_blocks];
+    cursor += counts.data_blocks;
+    let root_address = disk_addresses[cursor];
+    cursor += 1;
+    let mut level_counts = Vec::new();
+    let mut current = counts.leaf_blocks;
+    loop {
+        let count = current.div_ceil(capacity);
+        level_counts.push(count);
+        if count == 1 {
+            break;
+        }
+        current = count;
+    }
+    let height = level_counts.len();
+    let mut level_addresses: Vec<Vec<u64>> = vec![Vec::new(); height];
+    let mut level_logicals: Vec<Vec<u64>> = vec![Vec::new(); height];
+    let mut next_logical = leaf_offset
+        .checked_add(1)
+        .ok_or(FsError::ArithmeticOverflow)?;
+    for level in (1..height).rev() {
+        let count = level_counts[level - 1];
+        let mut addresses = Vec::with_capacity(count);
+        let mut logicals = Vec::with_capacity(count);
+        for _ in 0..count {
+            addresses.push(disk_addresses[cursor]);
+            cursor += 1;
+            logicals.push(next_logical);
+            next_logical = next_logical
+                .checked_add(1)
+                .ok_or(FsError::ArithmeticOverflow)?;
+        }
+        level_addresses[level - 1] = addresses;
+        level_logicals[level - 1] = logicals;
+    }
+    let leaf_addresses = &disk_addresses[cursor..cursor + counts.leaf_blocks];
+    cursor += counts.leaf_blocks;
+    let free_addresses = &disk_addresses[cursor..cursor + counts.free_blocks];
+    cursor += counts.free_blocks;
+    if cursor != disk_addresses.len() {
+        return Err(FsError::InvalidArgument);
+    }
+    let mut leaf_logicals = Vec::with_capacity(counts.leaf_blocks);
+    for _ in 0..counts.leaf_blocks {
+        leaf_logicals.push(next_logical);
+        next_logical = next_logical
+            .checked_add(1)
+            .ok_or(FsError::ArithmeticOverflow)?;
+    }
+    if next_logical > free_offset {
+        return Err(FsError::NoSpace);
+    }
+
     let mut all = Vec::with_capacity(entries.len() + 2);
     all.push(NewDirEntry::new(b".", owner, DirFileType::Directory));
     all.push(NewDirEntry::new(b"..", parent, DirFileType::Directory));
     all.extend_from_slice(entries);
-    let data_count =
-        leaf_directory_data_block_count(entries, owner, parent, block_size, is_v5, has_ftype)?;
-    let leaf_capacity = leaf_node_record_capacity(block_size, is_v5)?;
-    if leaf_capacity == 0 {
-        return Err(FsError::InvalidArgument);
-    }
-    let leaf_count = all.len().div_ceil(leaf_capacity);
-    let node_capacity = leaf_node_record_capacity(block_size, is_v5)?;
-    if leaf_count > node_capacity {
-        return Err(FsError::NoSpace);
-    }
-    let free_header_size = if is_v5 { 72 } else { 16 };
-    let free_capacity = block_size.saturating_sub(free_header_size) / 2;
-    if data_count > free_capacity {
-        return Err(FsError::NoSpace);
-    }
-    let expected = data_count
-        .checked_add(leaf_count)
-        .and_then(|value| value.checked_add(2))
-        .ok_or(FsError::ArithmeticOverflow)?;
-    if disk_addresses.len() != expected {
-        return Err(FsError::InvalidArgument);
-    }
 
+    // Data blocks and their leaf entries.
     let groups = plan_leaf_groups(&all, block_size, is_v5, has_ftype)?;
-    let mut data_blocks = Vec::with_capacity(data_count);
+    if groups.len() != counts.data_blocks {
+        return Err(FsError::Corrupted);
+    }
+    let mut data_blocks = Vec::with_capacity(counts.data_blocks);
     let mut leaf_entries = Vec::with_capacity(all.len());
-    let mut best_free = Vec::with_capacity(data_count);
+    let mut best_free = Vec::with_capacity(counts.data_blocks);
     for (index, group) in groups.iter().enumerate() {
         let build = build_directory_data_block(
             group,
@@ -934,13 +1062,17 @@ pub fn build_node_directory(
             is_v5,
             has_ftype,
             uuid,
-            disk_addresses[index],
+            data_addresses[index],
             lsn,
         )?;
         for (hash, offset) in build.leaf_entries {
+            let byte = index
+                .checked_mul(block_size)
+                .and_then(|value| value.checked_add(offset as usize))
+                .ok_or(FsError::ArithmeticOverflow)?;
             leaf_entries.push(LeafEntry {
                 hashval: hash,
-                address: ((index * block_size + offset as usize) / 8) as u32,
+                address: u32::try_from(byte / 8).map_err(|_| FsError::FileTooLarge)?,
             });
         }
         best_free.push(build.best_free);
@@ -948,99 +1080,180 @@ pub fn build_node_directory(
     }
     leaf_entries.sort_by_key(|entry| entry.hashval);
 
-    let leaf_header_size = if is_v5 { 64 } else { 16 };
-    // DA sibling and node pointers are logical filesystem-block numbers, not
-    // directory-block numbers. This builder currently emits one filesystem
-    // block per directory block, so block_size is also the filesystem size.
-    let leaf_offset = XFS_DIR2_LEAF_OFFSET / block_size as u64;
-    let mut leaf_blocks = Vec::with_capacity(leaf_count);
-    let mut root_entries = Vec::with_capacity(leaf_count);
-    for (leaf_index, chunk) in leaf_entries.chunks(leaf_capacity).enumerate() {
+    let header_size = if is_v5 { 64 } else { 16 };
+    let mut leaf_blocks = Vec::with_capacity(counts.leaf_blocks);
+    let mut children: Vec<(u32, u64)> = Vec::with_capacity(counts.leaf_blocks);
+    for (index, chunk) in leaf_entries.chunks(capacity).enumerate() {
+        let logical = leaf_logicals[index];
         let mut leaf = vec![0u8; block_size];
-        let logical = leaf_offset + leaf_index as u64 + 1;
-        if leaf_index != 0 {
-            leaf[0..4].copy_from_slice(&((logical - 1) as u32).to_be_bytes());
+        // DA block links are forw at offset 0 and back at offset 4.
+        if index != 0 {
+            leaf[4..8].copy_from_slice(
+                &u32::try_from(leaf_logicals[index - 1])
+                    .map_err(|_| FsError::FileTooLarge)?
+                    .to_be_bytes(),
+            );
         }
-        if leaf_index + 1 < leaf_count {
-            leaf[4..8].copy_from_slice(&((logical + 1) as u32).to_be_bytes());
+        if index + 1 < counts.leaf_blocks {
+            leaf[0..4].copy_from_slice(
+                &u32::try_from(leaf_logicals[index + 1])
+                    .map_err(|_| FsError::FileTooLarge)?
+                    .to_be_bytes(),
+            );
         }
         if is_v5 {
             leaf[8..10].copy_from_slice(&XFS_DIR3_LEAFN_MAGIC.to_be_bytes());
-            write_dir3_identification(
-                &mut leaf,
-                disk_addresses[data_count + leaf_index],
-                lsn,
-                uuid,
-                owner,
-            );
+            write_dir3_identification(&mut leaf, leaf_addresses[index], lsn, uuid, owner);
             leaf[56..58].copy_from_slice(&(chunk.len() as u16).to_be_bytes());
         } else {
             leaf[8..10].copy_from_slice(&XFS_DIR2_LEAFN_MAGIC.to_be_bytes());
             leaf[12..14].copy_from_slice(&(chunk.len() as u16).to_be_bytes());
         }
-        for (index, entry) in chunk.iter().enumerate() {
-            let offset = leaf_header_size + index * 8;
+        for (entry_index, entry) in chunk.iter().enumerate() {
+            let offset = header_size + entry_index * 8;
             leaf[offset..offset + 4].copy_from_slice(&entry.hashval.to_be_bytes());
             leaf[offset + 4..offset + 8].copy_from_slice(&entry.address.to_be_bytes());
         }
         if is_v5 {
             crate::crc::recalculate_crc_le(&mut leaf, 12).ok_or(FsError::BufferTooSmall)?;
         }
-        root_entries.push((
-            chunk.last().ok_or(FsError::Corrupted)?.hashval,
-            logical as u32,
-        ));
+        children.push((chunk.last().ok_or(FsError::Corrupted)?.hashval, logical));
         leaf_blocks.push(leaf);
     }
 
-    let root_address = disk_addresses[data_count + leaf_count];
+    // Internal DA node levels, bottom-up.
+    let mut level_blocks: Vec<Vec<Vec<u8>>> = vec![Vec::new(); height];
+    for level in 1..height {
+        let logicals = &level_logicals[level - 1];
+        let addresses = &level_addresses[level - 1];
+        let mut parents = Vec::with_capacity(logicals.len());
+        for (index, chunk) in children.chunks(capacity).enumerate() {
+            if index >= logicals.len() {
+                return Err(FsError::Corrupted);
+            }
+            let mut raw = vec![0u8; block_size];
+            if index != 0 {
+                raw[4..8].copy_from_slice(
+                    &u32::try_from(logicals[index - 1])
+                        .map_err(|_| FsError::FileTooLarge)?
+                        .to_be_bytes(),
+                );
+            }
+            if index + 1 < logicals.len() {
+                raw[0..4].copy_from_slice(
+                    &u32::try_from(logicals[index + 1])
+                        .map_err(|_| FsError::FileTooLarge)?
+                        .to_be_bytes(),
+                );
+            }
+            if is_v5 {
+                raw[8..10].copy_from_slice(&XFS_DIR3_NODE_MAGIC.to_be_bytes());
+                write_dir3_identification(&mut raw, addresses[index], lsn, uuid, owner);
+                raw[56..58].copy_from_slice(&(chunk.len() as u16).to_be_bytes());
+                raw[58..60].copy_from_slice(&(level as u16).to_be_bytes());
+            } else {
+                raw[8..10].copy_from_slice(&XFS_DIR2_NODE_MAGIC.to_be_bytes());
+                raw[12..14].copy_from_slice(&(chunk.len() as u16).to_be_bytes());
+                raw[14..16].copy_from_slice(&(level as u16).to_be_bytes());
+            }
+            for (entry_index, (hash, logical)) in chunk.iter().enumerate() {
+                let offset = header_size + entry_index * 8;
+                raw[offset..offset + 4].copy_from_slice(&hash.to_be_bytes());
+                raw[offset + 4..offset + 8].copy_from_slice(
+                    &u32::try_from(*logical)
+                        .map_err(|_| FsError::FileTooLarge)?
+                        .to_be_bytes(),
+                );
+            }
+            if is_v5 {
+                crate::crc::recalculate_crc_le(&mut raw, 12).ok_or(FsError::BufferTooSmall)?;
+            }
+            parents.push((chunk.last().ok_or(FsError::Corrupted)?.0, logicals[index]));
+            level_blocks[level - 1].push(raw);
+        }
+        if parents.len() != logicals.len() {
+            return Err(FsError::Corrupted);
+        }
+        children = parents;
+    }
+
+    // Root.
     let mut root = vec![0u8; block_size];
     if is_v5 {
         root[8..10].copy_from_slice(&XFS_DIR3_NODE_MAGIC.to_be_bytes());
         write_dir3_identification(&mut root, root_address, lsn, uuid, owner);
-        root[56..58].copy_from_slice(&(leaf_count as u16).to_be_bytes());
-        root[58..60].copy_from_slice(&1u16.to_be_bytes());
+        root[56..58].copy_from_slice(&(children.len() as u16).to_be_bytes());
+        root[58..60].copy_from_slice(&(height as u16).to_be_bytes());
     } else {
         root[8..10].copy_from_slice(&XFS_DIR2_NODE_MAGIC.to_be_bytes());
-        root[12..14].copy_from_slice(&(leaf_count as u16).to_be_bytes());
-        root[14..16].copy_from_slice(&1u16.to_be_bytes());
+        root[12..14].copy_from_slice(&(children.len() as u16).to_be_bytes());
+        root[14..16].copy_from_slice(&(height as u16).to_be_bytes());
     }
-    for (index, (hash, before)) in root_entries.iter().enumerate() {
-        let offset = leaf_header_size + index * 8;
+    for (index, (hash, logical)) in children.iter().enumerate() {
+        let offset = header_size + index * 8;
         root[offset..offset + 4].copy_from_slice(&hash.to_be_bytes());
-        root[offset + 4..offset + 8].copy_from_slice(&before.to_be_bytes());
+        root[offset + 4..offset + 8].copy_from_slice(
+            &u32::try_from(*logical)
+                .map_err(|_| FsError::FileTooLarge)?
+                .to_be_bytes(),
+        );
     }
     if is_v5 {
         crate::crc::recalculate_crc_le(&mut root, 12).ok_or(FsError::BufferTooSmall)?;
     }
 
-    let free_address = disk_addresses[data_count + leaf_count + 1];
-    let mut free = vec![0u8; block_size];
-    if is_v5 {
-        free[0..4].copy_from_slice(&XFS_DIR3_FREE_MAGIC.to_be_bytes());
-        write_dir3_block_identification(&mut free, free_address, lsn, uuid, owner);
-        free[48..52].copy_from_slice(&0u32.to_be_bytes());
-        free[52..56].copy_from_slice(&(data_count as u32).to_be_bytes());
-        free[56..60].copy_from_slice(&(data_count as u32).to_be_bytes());
-    } else {
-        free[0..4].copy_from_slice(&XFS_DIR2_FREE_MAGIC.to_be_bytes());
-        free[4..8].copy_from_slice(&0u32.to_be_bytes());
-        free[8..12].copy_from_slice(&(data_count as u32).to_be_bytes());
-        free[12..16].copy_from_slice(&(data_count as u32).to_be_bytes());
+    // Free-index blocks, one per `free_index_capacity` data blocks.
+    let free_capacity = free_index_capacity(block_size, is_v5);
+    let mut free_blocks = Vec::with_capacity(counts.free_blocks);
+    for (index, &address) in free_addresses.iter().enumerate() {
+        let first = index
+            .checked_mul(free_capacity)
+            .ok_or(FsError::ArithmeticOverflow)?;
+        let valid = (counts.data_blocks - first).min(free_capacity);
+        let mut raw = vec![0u8; block_size];
+        if is_v5 {
+            raw[0..4].copy_from_slice(&XFS_DIR3_FREE_MAGIC.to_be_bytes());
+            write_dir3_block_identification(&mut raw, address, lsn, uuid, owner);
+            raw[48..52].copy_from_slice(&(first as u32).to_be_bytes());
+            raw[52..56].copy_from_slice(&(valid as u32).to_be_bytes());
+            raw[56..60].copy_from_slice(&(valid as u32).to_be_bytes());
+        } else {
+            raw[0..4].copy_from_slice(&XFS_DIR2_FREE_MAGIC.to_be_bytes());
+            raw[4..8].copy_from_slice(&(first as u32).to_be_bytes());
+            raw[8..12].copy_from_slice(&(valid as u32).to_be_bytes());
+            raw[12..16].copy_from_slice(&(valid as u32).to_be_bytes());
+        }
+        let bests_offset = if is_v5 { 64 } else { 16 };
+        for entry in 0..valid {
+            let offset = bests_offset + entry * 2;
+            raw[offset..offset + 2].copy_from_slice(&best_free[first + entry].to_be_bytes());
+        }
+        if is_v5 {
+            crate::crc::recalculate_crc_le(&mut raw, 4).ok_or(FsError::BufferTooSmall)?;
+        }
+        free_blocks.push(raw);
     }
-    let bests_offset = if is_v5 { 64 } else { 16 };
-    for (index, best) in best_free.iter().enumerate() {
-        let offset = bests_offset + index * 2;
-        free[offset..offset + 2].copy_from_slice(&best.to_be_bytes());
+
+    let mut metadata_blocks =
+        Vec::with_capacity(counts.node_blocks + counts.leaf_blocks + counts.free_blocks);
+    metadata_blocks.push((leaf_offset, root));
+    for level in (1..height).rev() {
+        for (index, raw) in std::mem::take(&mut level_blocks[level - 1])
+            .into_iter()
+            .enumerate()
+        {
+            metadata_blocks.push((level_logicals[level - 1][index], raw));
+        }
     }
-    if is_v5 {
-        crate::crc::recalculate_crc_le(&mut free, 4).ok_or(FsError::BufferTooSmall)?;
+    for (index, raw) in leaf_blocks.into_iter().enumerate() {
+        metadata_blocks.push((leaf_logicals[index], raw));
+    }
+    for (index, raw) in free_blocks.into_iter().enumerate() {
+        metadata_blocks.push((free_offset + index as u64, raw));
     }
     Ok(DirNodeBuild {
         data_blocks,
-        leaf_blocks,
-        root_block: root,
-        free_block: free,
+        metadata_blocks,
         best_free,
     })
 }
@@ -1274,120 +1487,170 @@ mod tests {
             })
             .collect();
         for is_v5 in [false, true] {
-            let data_count =
-                leaf_directory_data_block_count(&entries, 128, 64, 512, is_v5, true).unwrap();
-            let leaf_capacity = leaf_node_record_capacity(512, is_v5).unwrap();
-            let leaf_count = (entries.len() + 2).div_ceil(leaf_capacity);
-            assert!(leaf_count > 1);
-            let addresses: Vec<u64> = (0..data_count + leaf_count + 2)
-                .map(|index| 16 + index as u64 * 8)
-                .collect();
+            let counts = node_directory_block_counts(&entries, 128, 64, 512, is_v5, true).unwrap();
+            assert!(counts.leaf_blocks > 1);
+            assert_eq!(counts.node_blocks, 1, "small tree has only its root");
+
+            let mut addresses = Vec::new();
+            addresses.extend((0..counts.data_blocks).map(|index| 16 + index as u64 * 8));
+            addresses.extend(
+                (0..counts.node_blocks + counts.leaf_blocks + counts.free_blocks)
+                    .map(|index| 900 + index as u64 * 8),
+            );
             let build = build_node_directory(
                 &entries, 128, 64, 512, is_v5, true, [0x5A; 16], &addresses, 11,
             )
             .unwrap();
-            assert_eq!(build.data_blocks.len(), data_count);
-            assert_eq!(build.leaf_blocks.len(), leaf_count);
-            assert_eq!(build.best_free.len(), data_count);
+            assert_eq!(build.data_blocks.len(), counts.data_blocks);
+            assert_eq!(
+                build.metadata_blocks.len(),
+                counts.node_blocks + counts.leaf_blocks + counts.free_blocks
+            );
+            assert_eq!(build.best_free.len(), counts.data_blocks);
+
+            let leaf_offset = XFS_DIR2_LEAF_OFFSET / 512;
+            let free_offset = XFS_DIR2_FREE_OFFSET / 512;
+            let (root_logical, root) = &build.metadata_blocks[0];
+            assert_eq!(*root_logical, leaf_offset);
 
             let leaf_magic = if is_v5 {
                 XFS_DIR3_LEAFN_MAGIC
             } else {
                 XFS_DIR2_LEAFN_MAGIC
             };
-            let leaf_offset = XFS_DIR2_LEAF_OFFSET / 512;
-            for (index, leaf) in build.leaf_blocks.iter().enumerate() {
+            for index in 0..counts.leaf_blocks {
+                let (logical, leaf) = &build.metadata_blocks[1 + index];
+                assert_eq!(*logical, leaf_offset + 1 + index as u64);
                 assert_eq!(u16::from_be_bytes([leaf[8], leaf[9]]), leaf_magic);
-                let logical = leaf_offset + index as u64 + 1;
+                // forw at 0, back at 4.
                 assert_eq!(
                     u32::from_be_bytes([leaf[0], leaf[1], leaf[2], leaf[3]]),
-                    if index == 0 { 0 } else { (logical - 1) as u32 }
+                    if index + 1 == counts.leaf_blocks {
+                        0
+                    } else {
+                        (*logical + 1) as u32
+                    }
                 );
                 assert_eq!(
                     u32::from_be_bytes([leaf[4], leaf[5], leaf[6], leaf[7]]),
-                    if index + 1 == leaf_count {
-                        0
-                    } else {
-                        (logical + 1) as u32
-                    }
+                    if index == 0 { 0 } else { (*logical - 1) as u32 }
                 );
                 if is_v5 {
                     let crc = u32::from_le_bytes([leaf[12], leaf[13], leaf[14], leaf[15]]);
                     assert!(crate::crc::verify_crc32c_field(leaf, 12, crc, true).is_ok());
                 }
             }
+
             let node_magic = if is_v5 {
                 XFS_DIR3_NODE_MAGIC
             } else {
                 XFS_DIR2_NODE_MAGIC
             };
-            assert_eq!(
-                u16::from_be_bytes([build.root_block[8], build.root_block[9]]),
-                node_magic
-            );
+            assert_eq!(u16::from_be_bytes([root[8], root[9]]), node_magic);
             let (count_offset, level_offset) = if is_v5 { (56, 58) } else { (12, 14) };
             assert_eq!(
-                u16::from_be_bytes([
-                    build.root_block[count_offset],
-                    build.root_block[count_offset + 1]
-                ]),
-                leaf_count as u16
+                u16::from_be_bytes([root[count_offset], root[count_offset + 1]]),
+                counts.leaf_blocks as u16
             );
             assert_eq!(
-                u16::from_be_bytes([
-                    build.root_block[level_offset],
-                    build.root_block[level_offset + 1]
-                ]),
+                u16::from_be_bytes([root[level_offset], root[level_offset + 1]]),
                 1
             );
             if is_v5 {
-                let crc = u32::from_le_bytes([
-                    build.root_block[12],
-                    build.root_block[13],
-                    build.root_block[14],
-                    build.root_block[15],
-                ]);
-                assert!(crate::crc::verify_crc32c_field(&build.root_block, 12, crc, true).is_ok());
+                let crc = u32::from_le_bytes([root[12], root[13], root[14], root[15]]);
+                assert!(crate::crc::verify_crc32c_field(root, 12, crc, true).is_ok());
             }
+
+            let (free_logical, free) = &build.metadata_blocks[1 + counts.leaf_blocks];
+            assert_eq!(*free_logical, free_offset);
             let (firstdb, nvalid, nused) = if is_v5 { (48, 52, 56) } else { (4, 8, 12) };
-            assert_eq!(
+            let field = |offset: usize| {
                 u32::from_be_bytes([
-                    build.free_block[firstdb],
-                    build.free_block[firstdb + 1],
-                    build.free_block[firstdb + 2],
-                    build.free_block[firstdb + 3]
-                ]),
-                0
-            );
-            assert_eq!(
-                u32::from_be_bytes([
-                    build.free_block[nvalid],
-                    build.free_block[nvalid + 1],
-                    build.free_block[nvalid + 2],
-                    build.free_block[nvalid + 3]
-                ]),
-                data_count as u32
-            );
-            assert_eq!(
-                u32::from_be_bytes([
-                    build.free_block[nused],
-                    build.free_block[nused + 1],
-                    build.free_block[nused + 2],
-                    build.free_block[nused + 3]
-                ]),
-                data_count as u32
-            );
+                    free[offset],
+                    free[offset + 1],
+                    free[offset + 2],
+                    free[offset + 3],
+                ])
+            };
+            assert_eq!(field(firstdb), 0);
+            assert_eq!(field(nvalid), counts.data_blocks as u32);
+            assert_eq!(field(nused), counts.data_blocks as u32);
             if is_v5 {
                 assert_eq!(
-                    u32::from_be_bytes(build.free_block[0..4].try_into().unwrap()),
+                    u32::from_be_bytes(free[0..4].try_into().unwrap()),
                     XFS_DIR3_FREE_MAGIC
                 );
-                let free_header = crate::directory::FreeHeaderV5::parse(&build.free_block).unwrap();
+                let free_header = crate::directory::FreeHeaderV5::parse(free).unwrap();
                 assert_eq!(free_header.first_db, 0);
-                assert_eq!(free_header.nvalid, data_count as u32);
-                assert_eq!(free_header.nused, data_count as u32);
-                free_header.verify_crc(&build.free_block).unwrap();
+                assert_eq!(free_header.nvalid, counts.data_blocks as u32);
+                assert_eq!(free_header.nused, counts.data_blocks as u32);
+                free_header.verify_crc(free).unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn large_node_directory_has_consistent_blocks_at_every_level() {
+        let entries: Vec<_> = (0..4_000)
+            .map(|index| {
+                NewDirEntry::new(
+                    format!("large-entry-{index:04}").as_bytes(),
+                    1_000 + index as u64,
+                    DirFileType::RegularFile,
+                )
+            })
+            .collect();
+        for is_v5 in [false, true] {
+            let counts = node_directory_block_counts(&entries, 128, 64, 512, is_v5, true).unwrap();
+            assert!(counts.node_blocks > 1, "expected several DA node blocks");
+            assert!(counts.free_blocks > 1, "expected several free-index blocks");
+            let mut addresses = Vec::new();
+            addresses.extend((0..counts.data_blocks).map(|index| 16 + index as u64 * 8));
+            addresses.extend(
+                (0..counts.node_blocks + counts.leaf_blocks + counts.free_blocks)
+                    .map(|index| 900 + index as u64 * 8),
+            );
+            let build = build_node_directory(
+                &entries, 128, 64, 512, is_v5, true, [0x5A; 16], &addresses, 11,
+            )
+            .unwrap();
+
+            let leaf_offset = XFS_DIR2_LEAF_OFFSET / 512;
+            let free_offset = XFS_DIR2_FREE_OFFSET / 512;
+            let leaf_magic = if is_v5 {
+                XFS_DIR3_LEAFN_MAGIC
+            } else {
+                XFS_DIR2_LEAFN_MAGIC
+            };
+            let node_magic = if is_v5 {
+                XFS_DIR3_NODE_MAGIC
+            } else {
+                XFS_DIR2_NODE_MAGIC
+            };
+            let (mut nodes, mut leaves, mut frees) = (0usize, 0usize, 0usize);
+            for (logical, raw) in &build.metadata_blocks {
+                if *logical >= free_offset {
+                    assert!(
+                        raw[0..4] == XFS_DIR2_FREE_MAGIC.to_be_bytes()
+                            || raw[0..4] == XFS_DIR3_FREE_MAGIC.to_be_bytes()
+                    );
+                    frees += 1;
+                } else if u16::from_be_bytes([raw[8], raw[9]]) == node_magic {
+                    nodes += 1;
+                } else {
+                    assert_eq!(u16::from_be_bytes([raw[8], raw[9]]), leaf_magic);
+                    assert!(*logical > leaf_offset);
+                    leaves += 1;
+                }
+            }
+            assert_eq!(nodes, counts.node_blocks);
+            assert_eq!(leaves, counts.leaf_blocks);
+            assert_eq!(frees, counts.free_blocks);
+
+            // The root is the first block of the leaf region.
+            let (root_logical, root) = &build.metadata_blocks[0];
+            assert_eq!(*root_logical, leaf_offset);
+            assert_eq!(u16::from_be_bytes([root[8], root[9]]), node_magic);
         }
     }
 

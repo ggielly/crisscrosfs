@@ -1219,7 +1219,7 @@ mod tests {
             build_leaf_directory,
             build_node_directory,
             leaf_directory_data_block_count,
-            leaf_node_record_capacity,
+            node_directory_block_counts,
             parse_block_directory,
             NewDirEntry,
         },
@@ -1312,7 +1312,11 @@ mod tests {
     }
 
     fn node_fixture(is_v5: bool) -> (DataFork, MemoryReader) {
-        let entries: Vec<_> = (0..100)
+        node_fixture_with_entries(is_v5, 100)
+    }
+
+    fn node_fixture_with_entries(is_v5: bool, entry_count: usize) -> (DataFork, MemoryReader) {
+        let entries: Vec<_> = (0..entry_count)
             .map(|index| {
                 NewDirEntry::new(
                     format!("node-entry-{index:03}").as_bytes(),
@@ -1321,17 +1325,14 @@ mod tests {
                 )
             })
             .collect();
-        let data_count =
-            leaf_directory_data_block_count(&entries, OWNER, PARENT, 512, is_v5, true).unwrap();
-        let leaf_capacity = leaf_node_record_capacity(512, is_v5).unwrap();
-        let leaf_count = (entries.len() + 2).div_ceil(leaf_capacity);
-        assert!(leaf_count > 1);
-
-        let mut addresses = Vec::new();
-        addresses.extend((0..data_count).map(|index| 100 + index as u64));
-        addresses.extend((0..leaf_count).map(|index| 200 + index as u64));
-        addresses.push(300);
-        addresses.push(400);
+        let counts =
+            node_directory_block_counts(&entries, OWNER, PARENT, 512, is_v5, true).unwrap();
+        let mut addresses: Vec<u64> = Vec::new();
+        addresses.extend((0..counts.data_blocks).map(|index| 100 + index as u64));
+        addresses.extend(
+            (0..counts.node_blocks + counts.leaf_blocks + counts.free_blocks)
+                .map(|index| 1500 + index as u64),
+        );
         let build = build_node_directory(
             &entries, OWNER, PARENT, 512, is_v5, true, UUID, &addresses, 11,
         )
@@ -1343,15 +1344,33 @@ mod tests {
             reader.insert(100 + index as u64, raw);
             extents.push(extent(index as u64, 100 + index as u64, 1));
         }
-        for (index, raw) in build.leaf_blocks.into_iter().enumerate() {
-            reader.insert(200 + index as u64, raw);
-            extents.push(extent(LEAF_BLOCK + 1 + index as u64, 200 + index as u64, 1));
+        for (index, (logical, raw)) in build.metadata_blocks.into_iter().enumerate() {
+            let physical = 1500 + index as u64;
+            reader.insert(physical, raw);
+            extents.push(extent(logical, physical, 1));
         }
-        reader.insert(300, build.root_block);
-        extents.push(extent(LEAF_BLOCK, 300, 1));
-        reader.insert(400, build.free_block);
-        extents.push(extent(XFS_DIR2_FREE_OFFSET / 512, 400, 1));
         extents.sort_by_key(|extent| extent.file_offset);
+        // Every LEAFN block must be readable at its logical address.
+        let leaf_magic = if is_v5 {
+            XFS_DIR3_LEAFN_MAGIC
+        } else {
+            XFS_DIR2_LEAFN_MAGIC
+        };
+        for leaf_index in 0..counts.leaf_blocks {
+            let logical = LEAF_BLOCK + counts.node_blocks as u64 + leaf_index as u64;
+            let physical = extents
+                .iter()
+                .find(|extent| extent.contains_file_block(logical))
+                .unwrap()
+                .translate(logical)
+                .unwrap();
+            let raw = &reader.blocks[&physical];
+            assert_eq!(
+                u16::from_be_bytes([raw[8], raw[9]]),
+                leaf_magic,
+                "leaf {leaf_index} at logical {logical} (physical {physical})"
+            );
+        }
         (DataFork::Extents(extents), reader)
     }
 
@@ -1432,7 +1451,7 @@ mod tests {
         let root = write_da_block(
             BlockKind::Node,
             LEAF_BLOCK,
-            300,
+            1500,
             &[(hash, (LEAF_BLOCK + 1) as u32)],
             0,
             0,
@@ -1464,10 +1483,10 @@ mod tests {
         reader.insert(100, data);
         reader.insert(200, leaf0);
         reader.insert(201, leaf1);
-        reader.insert(300, root);
+        reader.insert(1500, root);
         let fork = DataFork::Extents(vec![
             extent(0, 100, 1),
-            extent(LEAF_BLOCK, 300, 1),
+            extent(LEAF_BLOCK, 1500, 1),
             extent(LEAF_BLOCK + 1, 200, 1),
             extent(LEAF_BLOCK + 2, 201, 1),
         ]);
@@ -1521,7 +1540,7 @@ mod tests {
                 let reads = reader.reads.borrow();
                 assert!(reads.len() <= 4, "unexpected reads: {reads:?}");
                 assert!(reads.len() >= 3);
-                assert!(reads.contains(&300));
+                assert!(reads.contains(&1500));
             }
 
             let (fork, reader) = node_fixture(is_v5);
@@ -1604,7 +1623,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(second, (502, DirFileType::Socket));
-            assert_eq!(*reader.reads.borrow(), vec![100, 300, 200, 201]);
+            assert_eq!(*reader.reads.borrow(), vec![100, 1500, 200, 201]);
 
             let mut duplicate = reader.blocks[&201].clone();
             let address_offset = if is_v5 { 68 } else { 20 };
@@ -1746,7 +1765,7 @@ mod tests {
     #[test]
     fn v5_node_identity_fields_are_checked() {
         let (fork, mut reader) = node_fixture(true);
-        let original = reader.blocks[&300].clone();
+        let original = reader.blocks[&1500].clone();
         for case in 0..4 {
             let mut raw = original.clone();
             match case {
@@ -1764,7 +1783,7 @@ mod tests {
                     recalc_da(&mut raw, true);
                 }
             }
-            reader.insert(300, raw);
+            reader.insert(1500, raw);
             assert!(
                 matches!(
                     lookup_directory(
@@ -1851,10 +1870,10 @@ mod tests {
         ));
 
         let (fork, mut reader) = node_fixture(true);
-        let mut root = reader.blocks[&300].clone();
+        let mut root = reader.blocks[&1500].clone();
         root[58..60].copy_from_slice(&2u16.to_be_bytes());
         recalc_da(&mut root, true);
-        reader.insert(300, root);
+        reader.insert(1500, root);
         assert!(matches!(
             lookup_directory(
                 &fork,
@@ -1873,9 +1892,9 @@ mod tests {
         ));
 
         let (fork, mut reader) = node_fixture(false);
-        let mut root = reader.blocks[&300].clone();
+        let mut root = reader.blocks[&1500].clone();
         root[20..24].copy_from_slice(&1u32.to_be_bytes());
-        reader.insert(300, root);
+        reader.insert(1500, root);
         assert!(matches!(
             lookup_directory(
                 &fork,
@@ -2010,5 +2029,72 @@ mod tests {
             ),
             Err(FsError::Corrupted)
         ));
+    }
+
+    #[test]
+    fn multi_level_node_trees_and_multiple_free_blocks_round_trip() {
+        for is_v5 in [false, true] {
+            let entry_count = 4_000usize;
+            let entries: Vec<_> = (0..entry_count)
+                .map(|index| {
+                    NewDirEntry::new(
+                        format!("node-entry-{index:03}").as_bytes(),
+                        1_000 + index as u64,
+                        DirFileType::RegularFile,
+                    )
+                })
+                .collect();
+            let counts =
+                node_directory_block_counts(&entries, OWNER, PARENT, 512, is_v5, true).unwrap();
+            assert!(
+                counts.node_blocks > 1,
+                "the fixture must need several DA node blocks"
+            );
+            assert!(
+                counts.free_blocks > 1,
+                "the fixture must need several free-index blocks"
+            );
+
+            let (fork, reader) = node_fixture_with_entries(is_v5, entry_count);
+            for index in [0usize, 1_234, entry_count - 1] {
+                let name = format!("node-entry-{index:03}");
+                let (ino, file_type) = lookup_directory(
+                    &fork,
+                    name.as_bytes(),
+                    &geometry(512),
+                    &options(is_v5),
+                    &reader,
+                )
+                .unwrap_or_else(|error| panic!("lookup {name}: {error:?}"));
+                assert_eq!(ino, 1_000 + index as u64);
+                assert_eq!(file_type, DirFileType::RegularFile);
+            }
+
+            // Every free-index block must describe its own slice of data
+            // blocks; the kernel addresses them positionally.
+            let capacity = if is_v5 {
+                (512 - 64) / 2
+            } else {
+                (512 - 16) / 2
+            };
+            let first_free = counts.node_blocks + counts.leaf_blocks;
+            for index in 0..counts.free_blocks {
+                let raw = &reader.blocks[&(1500 + (first_free + index) as u64)];
+                let (firstdb, nvalid) = if is_v5 {
+                    let header = crate::directory::FreeHeaderV5::parse(raw).unwrap();
+                    (header.first_db as usize, header.nvalid as usize)
+                } else {
+                    (
+                        u32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]]) as usize,
+                        u32::from_be_bytes([raw[8], raw[9], raw[10], raw[11]]) as usize,
+                    )
+                };
+                assert_eq!(firstdb, index * capacity);
+                assert_eq!(
+                    nvalid,
+                    (counts.data_blocks - index * capacity).min(capacity)
+                );
+            }
+        }
     }
 }
