@@ -88,7 +88,7 @@ The writer fails closed rather than silently producing incomplete metadata:
 - Pending async read/write callbacks use owned buffers for request-lifetime safety, so they add one copy compared with the synchronous fast path.
 - Dirty data is capped at 4 MiB per file and 16 MiB globally. A file with pending data flushes it when it hits its cap; under heavy parallel writes, a write can still fail with out-of-memory while other files hold the global budget, and succeeds once those writes are flushed (`flush_file`, `sync`, or unmount).
 - Extended-attribute mutation is not implemented, but existing attribute-fork bytes are preserved when inodes are rewritten; unlinking an inode with attribute extents is rejected rather than leaking those blocks. A data-fork rebuild recomputes `di_nblocks` from data and BMBT blocks only, so remote attribute-fork blocks are not included.
-- Log replay applies regular buffer items only. XFS inode-buffer (`XFS_BLF_INODE_BUF`) next-unlinked handling, the cancel table, and per-item on-disk LSN comparison are not implemented; a valid log that needs them may be rejected instead of replayed. An active log that wrapped cycles without a clean unmount is refused rather than partially replayed.
+- Log replay applies regular buffer items only. XFS inode-buffer (`XFS_BLF_INODE_BUF`) next-unlinked handling, the cancel table, and per-item on-disk LSN comparison are not implemented; a valid log that needs them may be rejected instead of replayed. Recovery spans a log wrap: records from the older cycle are replayed from the recorded tail up to the head.
 - Several v5 metadata writers still stamp LSN 0 (BMBT, BNO/CNT, IBT/FIBT); crash ordering relies on the log record, not on the metadata LSN.
 - WinFsp `create` ignores the caller's security descriptor (ACL mutation is not supported); new files and directories use 0644/0755.
 - The async I/O worker pool and its callback queue are bounded; past the queue ceiling the dispatcher runs the work inline, so a burst of pending requests throttles instead of growing memory without limit.
@@ -120,6 +120,19 @@ crisscrossfs.exe gui
 The tray icon offers *Show CrissCrossFS*, *Unmount all* and *Exit*. The GUI and the
 CLI share the same mount layer, so a volume mounted from the GUI behaves exactly
 like one mounted with `crisscrossfs mount`.
+
+The list shows the source, XFS label, size and mount status of every detected
+volume. Selecting a row fills the details pane below it: for image files it
+shows the filesystem version, geometry, free space, label, UUID, enabled
+features, and whether the experimental writer accepts the volume (the same
+feature check a writable mount performs); physical volumes are always
+read-only. **Case-insensitive lookup** is passed to the mounted filesystem, and
+both checkboxes take effect at mount time.
+
+The GUI remembers its state in `%APPDATA%\CrissCrossFS\gui.toml`: the read-write
+and case-insensitive choices, dispatcher/worker counts, and the last image files
+opened, which are re-listed (and re-summarized) at the next start. **Start with
+Windows** adds or removes the per-user `HKCU\...\CurrentVersion\Run` entry.
 
 A warning icon appears next to the status line when the last mount or unmount
 needs attention: a volume that was not cleanly unmounted (its log still needs

@@ -130,48 +130,41 @@ impl Journal {
         let Some(last) = records.last() else {
             return Err(FsError::Corrupted);
         };
-        let current_cycle = last.header.h_cycle;
-        let total_records = records.len();
-        let current: Vec<_> = records
-            .into_iter()
-            .filter(|record| record.header.h_cycle == current_cycle)
-            .collect();
-        let last = current.last().ok_or(FsError::Corrupted)?;
-
+        // Records are ordered oldest to newest by (cycle, block). A log that
+        // wrapped without a clean unmount still has records from the older
+        // cycle, so replay the full tail-to-head range instead of dropping
+        // them.
         let mut last_unmount = None;
-        for (index, record) in current.iter().enumerate() {
+        for (index, record) in records.iter().enumerate() {
             if is_unmount_record(&record.raw, self.superblock.uuid)? {
                 last_unmount = Some(index);
             }
         }
-        if current.len() != total_records && last_unmount.is_none() {
-            // Records from an older log cycle are still active (the log wrapped
-            // without a clean unmount). Replaying across the wrap needs the
-            // full tail-to-head range; refuse instead of dropping committed
-            // transactions from the previous cycle.
-            return Err(FsError::NotSupported);
-        }
         let replay_start = last_unmount.map(|index| index + 1).unwrap_or(0);
         let tail_lsn = if let Some(index) = last_unmount {
-            Self::lsn_after(&current[index].header, self.log_basic_blocks)
+            Self::lsn_after(&records[index].header, self.log_basic_blocks)
         } else {
-            current
+            records
                 .iter()
                 .map(|record| record.header.h_tail_lsn)
                 .filter(|lsn| *lsn != 0)
                 .min()
-                .unwrap_or_else(|| current[0].header.h_lsn)
+                .unwrap_or_else(|| records[0].header.h_lsn)
         };
 
-        let replay: Vec<_> = current[replay_start..]
+        let replay: Vec<_> = records[replay_start..]
             .iter()
             .filter(|record| record.header.h_lsn >= tail_lsn)
             .collect();
         self.replayed = !replay.is_empty();
         for pair in replay.windows(2) {
-            if pair[1].block != Self::block_after(&pair[0].header, self.log_basic_blocks)
-                || pair[1].header.h_prev_block != pair[0].block
-            {
+            let after = Self::block_after(&pair[0].header, self.log_basic_blocks);
+            let same_cycle = after != 0
+                && pair[1].block == after
+                && pair[1].header.h_cycle == pair[0].header.h_cycle;
+            let wrapped = pair[1].block == 0
+                && pair[1].header.h_cycle == pair[0].header.h_cycle.wrapping_add(1);
+            if !(same_cycle || wrapped) || pair[1].header.h_prev_block != pair[0].block {
                 return Err(FsError::Corrupted);
             }
         }
@@ -537,20 +530,13 @@ impl Journal {
     /// Used to warn on read-only mounts, which never replay the log.
     pub(crate) fn log_needs_replay(&self) -> FsResult<bool> {
         let records = self.scan()?;
-        let Some(last) = records.last() else {
-            return Ok(false);
-        };
-        let current: Vec<_> = records
-            .iter()
-            .filter(|record| record.header.h_cycle == last.header.h_cycle)
-            .collect();
         let mut last_unmount = None;
-        for (index, record) in current.iter().enumerate() {
+        for (index, record) in records.iter().enumerate() {
             if is_unmount_record(&record.raw, self.superblock.uuid)? {
                 last_unmount = Some(index);
             }
         }
-        Ok(current.len() > last_unmount.map_or(0, |index| index + 1))
+        Ok(records.len() > last_unmount.map_or(0, |index| index + 1))
     }
 
     fn apply_items(
@@ -938,6 +924,65 @@ mod tests {
         );
         assert_eq!(reopened.cycle, journal.cycle);
         assert_eq!(reopened.head_block, journal.head_block);
+    }
+
+    #[test]
+    fn recovery_spans_a_wrap_without_a_clean_unmount() {
+        let device = Device::new();
+        let superblock = superblock();
+        let log_start = Journal::new(device.clone(), superblock.clone())
+            .unwrap()
+            .log_start_bytes;
+        let log_blocks = Journal::new(device.clone(), superblock.clone())
+            .unwrap()
+            .log_basic_blocks;
+        // An old-cycle record near the end of the log stays active after the
+        // head wraps to block 0 of the next cycle.
+        let seed_block = log_blocks - 10;
+        let seed = encode_transaction(
+            &LogTransaction {
+                tid: 1,
+                items: vec![buffer_item(20, 0xAA)],
+                inode_items: Vec::new(),
+            },
+            7,
+            seed_block,
+            u32::MAX,
+            0,
+            [0xA5; 16],
+            DEFAULT_ICLOG_SIZE,
+            XLOG_FMT_LINUX_LE,
+            1,
+        )
+        .unwrap();
+        write_exact_at(
+            device.as_ref(),
+            log_start + u64::from(seed_block) * 512,
+            &seed,
+            device.size(),
+        )
+        .unwrap();
+
+        let mut journal = Journal::new(device.clone(), superblock.clone()).unwrap();
+        journal.cycle = 7;
+        journal.head_block = log_blocks - 1;
+        journal.prev_block = seed_block;
+        journal.tail_lsn = (7u64 << 32) | u64::from(seed_block);
+        journal.next_tid = 2;
+        let lsn = journal
+            .commit(vec![buffer_item(21, 0xB2)], Vec::new())
+            .unwrap();
+        assert_eq!(lsn >> 32, 8, "the record starts a new cycle");
+        assert_eq!(lsn as u32, 0);
+        drop(journal);
+
+        let mut reopened = Journal::new(device.clone(), superblock).unwrap();
+        reopened
+            .recover()
+            .expect("recovery must replay across the wrap");
+        let data = device.data.lock().unwrap();
+        assert_eq!(&data[20 * 512..21 * 512], &[0xAA; 512]);
+        assert_eq!(&data[21 * 512..22 * 512], &[0xB2; 512]);
     }
 
     fn buffer_item(target: u64, byte: u8) -> LogBufferItem {

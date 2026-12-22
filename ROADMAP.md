@@ -85,7 +85,6 @@ The writer fails closed for these cases:
 - New chunks are unavailable on allocation groups whose free space cannot satisfy the chunk alignment.
 - Realtime or quota-enabled filesystems and RMAP-backed allocation groups.
 - REFCOUNBT mutation, including shared-refcount and CoW staging extents.
-- Recovery across a log wrap without a clean unmount (the driver refuses instead of replaying a partial range).
 - Extended-attribute mutation.
 - Physical-device writes and service auto-mount writes.
 
@@ -130,7 +129,7 @@ The writer fails closed for these cases:
 1. Add integration coverage for new inode-chunk allocation on a writable image (geometry, records, initialization, and AGI/superblock accounting are unit-tested).
 2. Implement RMAP updates or retain explicit rejection.
 3. Add refcount-record mutation and CoW staging only with a complete reflink transaction model.
-4. Implement recovery across a log wrap without a clean unmount.
+4. Add crash-injection coverage for recovery across a log wrap.
 5. Add attribute-fork mutation only with complete local/remote attribute codecs.
 
 ### Priority 3: hardening and performance

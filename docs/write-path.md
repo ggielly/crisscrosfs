@@ -84,9 +84,10 @@ split batch stages its own superblock counters and is independently durable.
 `Journal` writes standard v2 records (512-byte header, native-endian items,
 cycle stamps, CRC32C) and wraps to the next cycle when a record does not fit.
 Recovery scans the physical log, replays committed buffer and logical inode
-items up to the last clean-unmount record, and refuses active logs that wrapped
-without a clean unmount instead of replaying a partial range. Read-only mounts
-never replay; they only warn when replay would be needed.
+items up to the last clean-unmount record, and spans log cycles when the log
+wrapped without a clean unmount: replay starts at the recorded tail and walks
+the old cycle's records before the new cycle's. Read-only mounts never replay;
+they only warn when replay would be needed.
 
 A transaction that does not fit one record is written as several records;
 operations are merged across them and `XLOG_CONTINUE_TRANS` fragments are
