@@ -144,6 +144,70 @@ impl BlockAllocator {
         Err(FsError::NoSpace)
     }
 
+    /// Allocate one contiguous extent from `ag`, aligned to `alignment`
+    /// allocation-group blocks.
+    ///
+    /// Used for inode chunks, which XFS requires to start on an inode-cluster
+    /// boundary. A larger free extent is split around the aligned allocation.
+    pub fn allocate_blocks_aligned_in_ag(
+        &mut self,
+        ag: u32,
+        count: u32,
+        alignment: u32,
+    ) -> FsResult<FreeExtent> {
+        if count == 0 || alignment == 0 || !alignment.is_power_of_two() {
+            return Err(FsError::InvalidArgument);
+        }
+        if ag >= self.sb.ag_count {
+            return Err(FsError::InvalidArgument);
+        }
+        let ag_blocks = self.sb.ag_blocks;
+        {
+            let state = self.load_ag(ag)?;
+            let mut selected = None;
+            for (index, rec) in state.free.iter().enumerate() {
+                let start = align_up(rec.start_block, alignment)?;
+                if start
+                    .checked_add(count)
+                    .is_some_and(|end| end <= rec.end_block())
+                {
+                    selected = Some((index, start));
+                    break;
+                }
+            }
+            let Some((index, start)) = selected else {
+                return Err(FsError::NoSpace);
+            };
+            if let Some(tree) = &state.refcount {
+                tree.ensure_unshared(start, count, ag_blocks)?;
+            }
+            let record = state.free.remove(index);
+            let allocation_end = start
+                .checked_add(count)
+                .ok_or(FsError::ArithmeticOverflow)?;
+            if record.start_block < start {
+                state.free.push(AllocRec {
+                    start_block: record.start_block,
+                    block_count: start - record.start_block,
+                });
+            }
+            if allocation_end < record.end_block() {
+                state.free.push(AllocRec {
+                    start_block: allocation_end,
+                    block_count: record.end_block() - allocation_end,
+                });
+            }
+            state.dirty = true;
+            canonicalize(&mut state.free)?;
+            self.free_block_delta -= i128::from(count);
+            Ok(FreeExtent {
+                ag_num: ag,
+                ag_block: start,
+                block_count: count,
+            })
+        }
+    }
+
     /// Return a contiguous extent to the free pool.
     pub fn free_blocks(&mut self, extent: FreeExtent) -> FsResult<()> {
         if extent.block_count == 0 || extent.ag_num >= self.sb.ag_count {
@@ -568,6 +632,16 @@ impl BlockAllocator {
     }
 }
 
+fn align_up(value: u32, alignment: u32) -> FsResult<u32> {
+    if alignment == 0 || !alignment.is_power_of_two() {
+        return Err(FsError::InvalidArgument);
+    }
+    value
+        .checked_add(alignment - 1)
+        .map(|rounded| rounded & !(alignment - 1))
+        .ok_or(FsError::ArithmeticOverflow)
+}
+
 fn canonicalize(records: &mut Vec<AllocRec>) -> FsResult<()> {
     records.sort_by_key(|rec| rec.start_block);
     let mut merged: Vec<AllocRec> = Vec::with_capacity(records.len());
@@ -673,6 +747,20 @@ mod tests {
         assert!(matches!(
             canonicalize(&mut overlap),
             Err(FsError::Corrupted)
+        ));
+    }
+
+    #[test]
+    fn alignment_rounds_up_and_rejects_invalid_values() {
+        assert_eq!(align_up(0, 8).unwrap(), 0);
+        assert_eq!(align_up(1, 8).unwrap(), 8);
+        assert_eq!(align_up(8, 8).unwrap(), 8);
+        assert_eq!(align_up(9, 8).unwrap(), 16);
+        assert!(matches!(align_up(1, 0), Err(FsError::InvalidArgument)));
+        assert!(matches!(align_up(1, 3), Err(FsError::InvalidArgument)));
+        assert!(matches!(
+            align_up(u32::MAX, 8),
+            Err(FsError::ArithmeticOverflow)
         ));
     }
 

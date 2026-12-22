@@ -202,6 +202,7 @@ mod tests {
             log_sector_log: 0,
             log_sector_size: 0,
             log_unit: 1,
+            inode_align: 0,
             features2: 0,
             features_compat: 0,
             features_ro_compat: 0,

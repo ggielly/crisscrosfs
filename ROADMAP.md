@@ -1,7 +1,7 @@
 # CrissCrossFS Implementation Roadmap
 
-> **Version**: 6.0
-> **Last Updated**: 2026-11-26
+> **Version**: 6.1
+> **Last Updated**: 2026-12-22
 > **Overall Status**: 🚧 Experimental read/write image support
 
 ---
@@ -52,6 +52,7 @@ fs-abstraction → xfs-rs → xfs-vfs → fs-winfsp-glue
 - [x] Transactional BNO/CNT collection and rebuild
 - [x] AGF, AGFL, and superblock free-space updates
 - [x] Existing-chunk INOBT/FINOBT allocation/free and AGI updates
+- [x] New 64-inode chunk creation: aligned block allocation, inode-image initialization, INOBT/FINOBT insertion, and AGI/superblock counting
 - [x] Sparse inode B+tree records
 - [x] Single-leaf REFCOUNBT validation and shared/CoW overwrite/free rejection
 - [x] Local/extent/B+tree file writes and BMBT rebuild
@@ -72,7 +73,7 @@ fs-abstraction → xfs-rs → xfs-vfs → fs-winfsp-glue
 
 The writer fails closed for these cases:
 
-- New physical inode-cluster allocation; only existing free inode chunks are reused.
+- Growing the INOBT/FINOBT: a new inode chunk is only created when the existing tree shape can hold its record. New chunks are also unavailable on allocation groups whose free space cannot satisfy the chunk alignment.
 - Realtime or quota-enabled filesystems and RMAP-backed allocation groups.
 - REFCOUNBT mutation, including shared-refcount and CoW staging extents.
 - Directory node trees requiring more than one DA-node level or more than one free-index block.
@@ -119,7 +120,7 @@ The writer fails closed for these cases:
 
 ### Priority 2: bounded writer completion
 
-1. Implement new inode-cluster allocation with correct cluster geometry and initialization.
+1. Add integration coverage for new inode-chunk allocation on a writable image (geometry, records, initialization, and AGI/superblock accounting are unit-tested).
 2. Implement RMAP updates or retain explicit rejection.
 3. Generalize REFCOUNBT and directory node-tree rebuilding beyond one level.
 4. Implement log wrap/checkpointing and multi-record transactions.

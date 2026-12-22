@@ -7,7 +7,7 @@ use std::{
 
 use fs_abstraction::{BlockDevice, FsError, FsResult};
 use xfs_rs::{
-    inode_alloc::{InodeBtreeRec, SparseInodeBtreeRec},
+    inode_alloc::{init_free_inode, InodeBtreeRec, SparseInodeBtreeRec, XFS_INODES_PER_CHUNK},
     short_btree::{
         collect_short_btree_checked,
         plan_short_btree,
@@ -21,7 +21,8 @@ use xfs_rs::{
 };
 
 use crate::{
-    io::{read_exact_at, ClosureBlockReader},
+    allocator::BlockAllocator,
+    io::{read_exact_at, write_exact_at, ClosureBlockReader},
     transaction::{MetadataKind, WriteBatch},
 };
 
@@ -135,8 +136,36 @@ impl InodeAllocator {
         self.unlinked_next.clear();
     }
 
+    /// Allocate one inode, first reusing a free inode in an existing chunk and
+    /// otherwise adding a new inode chunk to the allocation group.
+    pub fn allocate_inode(
+        &mut self,
+        allocator: &mut BlockAllocator,
+        is_directory: bool,
+    ) -> FsResult<u64> {
+        if self.any_free_inode()? {
+            return self.allocate_from_existing_chunk(is_directory);
+        }
+        self.allocate_new_chunk(allocator)?;
+        self.allocate_from_existing_chunk(is_directory)
+    }
+
+    fn any_free_inode(&mut self) -> FsResult<bool> {
+        for ag in 0..self.sb.ag_count {
+            let state = self.load_ag(ag)?;
+            if state
+                .ibt_records
+                .iter()
+                .any(|record| record.free_count() != 0)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Allocate one inode from an existing chunk.
-    pub fn allocate_inode(&mut self, is_directory: bool) -> FsResult<u64> {
+    fn allocate_from_existing_chunk(&mut self, is_directory: bool) -> FsResult<u64> {
         let ag_inode_count = u64::from(self.sb.ag_blocks) << u32::from(self.sb.inode_per_block_log);
         for ag in 0..self.sb.ag_count {
             let state = self.load_ag(ag)?;
@@ -194,11 +223,9 @@ impl InodeAllocator {
                     state.fibt_records.remove(fibt_index);
                 }
             }
-            state.agi.inode_count = state
-                .agi
-                .inode_count
-                .checked_add(1)
-                .ok_or(FsError::ArithmeticOverflow)?;
+            // AGI `count` is the number of inodes in inode chunks, not the
+            // number in use: allocating from an existing chunk only moves one
+            // inode from free to used.
             state.agi.free_inode_count = state
                 .agi
                 .free_inode_count
@@ -210,11 +237,186 @@ impl InodeAllocator {
             }
             state.dirty = true;
             self.free_inode_delta -= 1;
-            self.inode_count_delta -= 1;
             let shift = u32::from(self.sb.ag_block_log) + u32::from(self.sb.inode_per_block_log);
             return Ok((u64::from(ag) << shift) | u64::from(ag_ino));
         }
         Err(FsError::NoSpace)
+    }
+
+    /// Number of inodes stored in one filesystem block.
+    fn inodes_per_block(&self) -> FsResult<u32> {
+        1u32.checked_shl(u32::from(self.sb.inode_per_block_log))
+            .filter(|value| *value != 0)
+            .ok_or(FsError::Corrupted)
+    }
+
+    /// Number of filesystem blocks covered by one 64-inode chunk.
+    fn blocks_per_chunk(&self) -> FsResult<u32> {
+        let inodes_per_block = self.inodes_per_block()?;
+        if !XFS_INODES_PER_CHUNK.is_multiple_of(inodes_per_block) {
+            return Err(FsError::NotSupported);
+        }
+        Ok(XFS_INODES_PER_CHUNK / inodes_per_block)
+    }
+
+    /// Alignment required for a new chunk: at least one chunk, and the
+    /// filesystem's inode-cluster alignment when it is larger.
+    fn chunk_alignment(&self) -> FsResult<u32> {
+        Ok(self.blocks_per_chunk()?.max(self.sb.inode_align))
+    }
+
+    /// Add one 64-inode chunk to the first allocation group that has both
+    /// free space and room in its inode B+trees.
+    fn allocate_new_chunk(&mut self, allocator: &mut BlockAllocator) -> FsResult<()> {
+        let blocks = self.blocks_per_chunk()?;
+        let alignment = self.chunk_alignment()?;
+        let block_size = self.sb.block_size as usize;
+        let is_v5 = self.sb.is_v5();
+        let sparse = self.sb.has_sparse_inodes();
+        for ag in 0..self.sb.ag_count {
+            {
+                let state = self.load_ag(ag)?;
+                let ibt_required = required_block_count(
+                    ShortBtreeKind::Inode,
+                    state.ibt_records.len() + 1,
+                    block_size,
+                    is_v5,
+                )?;
+                if ibt_required > state.ibt.blocks.len() {
+                    continue;
+                }
+                if state.fibt.is_some() {
+                    let fibt_required = required_block_count(
+                        ShortBtreeKind::FreeInode,
+                        state.fibt_records.len() + 1,
+                        block_size,
+                        is_v5,
+                    )?;
+                    if fibt_required
+                        > state
+                            .fibt
+                            .as_ref()
+                            .map(|snapshot| snapshot.blocks.len())
+                            .unwrap_or(0)
+                    {
+                        continue;
+                    }
+                }
+            }
+            let allocation = match allocator.allocate_blocks_aligned_in_ag(ag, blocks, alignment) {
+                Ok(allocation) => allocation,
+                Err(FsError::NoSpace) => continue,
+                Err(error) => return Err(error),
+            };
+            let start_block = allocation.ag_block;
+            self.initialize_inode_chunk(ag, start_block)?;
+            let ag_ino = start_block
+                .checked_shl(u32::from(self.sb.inode_per_block_log))
+                .ok_or(FsError::ArithmeticOverflow)?;
+            self.register_new_chunk(ag, ag_ino, sparse)?;
+            return Ok(());
+        }
+        Err(FsError::NoSpace)
+    }
+
+    /// Link an already-initialized chunk into the AGI and the inode B+trees.
+    fn register_new_chunk(&mut self, ag: u32, ag_ino: u32, sparse: bool) -> FsResult<()> {
+        let state = self.load_ag(ag)?;
+        let record = Self::new_chunk_record(ag_ino, sparse)?;
+        let position = state
+            .ibt_records
+            .partition_point(|record| record.start_ino() < ag_ino);
+        state.ibt_records.insert(position, record.clone());
+        if state.fibt.is_some() {
+            let position = state
+                .fibt_records
+                .partition_point(|record| record.start_ino() < ag_ino);
+            state.fibt_records.insert(position, record);
+        }
+        state.agi.inode_count = state
+            .agi
+            .inode_count
+            .checked_add(XFS_INODES_PER_CHUNK)
+            .ok_or(FsError::ArithmeticOverflow)?;
+        state.agi.free_inode_count = state
+            .agi
+            .free_inode_count
+            .checked_add(XFS_INODES_PER_CHUNK)
+            .ok_or(FsError::ArithmeticOverflow)?;
+        state.agi.recent_inode = ag_ino;
+        state.dirty = true;
+        self.free_inode_delta += i128::from(XFS_INODES_PER_CHUNK);
+        self.inode_count_delta += i128::from(XFS_INODES_PER_CHUNK);
+        Ok(())
+    }
+
+    fn new_chunk_record(ag_ino: u32, sparse: bool) -> FsResult<InodeRecord> {
+        if sparse {
+            let record = SparseInodeBtreeRec {
+                start_ino: ag_ino,
+                holemask: 0,
+                inode_count: XFS_INODES_PER_CHUNK as u8,
+                free_count: XFS_INODES_PER_CHUNK as u8,
+                free_bitmap: u64::MAX,
+            };
+            record.validate()?;
+            Ok(InodeRecord::Sparse(record))
+        } else {
+            Ok(InodeRecord::Full(InodeBtreeRec {
+                start_ino: ag_ino,
+                free_count: XFS_INODES_PER_CHUNK,
+                free_bitmap: u64::MAX,
+            }))
+        }
+    }
+
+    /// Write initialized inode images for one freshly allocated chunk.
+    ///
+    /// The images are written and flushed before the transaction that links
+    /// them into the INOBT commits. Until that commit the blocks are still
+    /// free, so a crash can only leave inode bytes in free space (overwritten
+    /// later); after the commit the flushed images are already durable. This
+    /// keeps a whole chunk out of the 32 KiB log record.
+    fn initialize_inode_chunk(&self, ag: u32, start_block: u32) -> FsResult<()> {
+        let inodes_per_block = self.inodes_per_block()?;
+        let blocks = self.blocks_per_chunk()?;
+        let inode_size = self.sb.inode_size as usize;
+        let block_size = self.sb.block_size as usize;
+        let shift = u32::from(self.sb.ag_block_log) + u32::from(self.sb.inode_per_block_log);
+        if shift >= 64 {
+            return Err(FsError::Corrupted);
+        }
+        for block_index in 0..blocks {
+            let ag_block = start_block
+                .checked_add(block_index)
+                .ok_or(FsError::ArithmeticOverflow)?;
+            let absolute = u64::from(ag)
+                .checked_mul(u64::from(self.sb.ag_blocks))
+                .and_then(|value| value.checked_add(u64::from(ag_block)))
+                .ok_or(FsError::ArithmeticOverflow)?;
+            let offset = absolute
+                .checked_mul(u64::from(self.sb.block_size))
+                .ok_or(FsError::ArithmeticOverflow)?;
+            let mut raw = vec![0u8; block_size];
+            for slot in 0..inodes_per_block {
+                let ag_ino = ag_block
+                    .checked_shl(u32::from(self.sb.inode_per_block_log))
+                    .and_then(|value| value.checked_add(slot))
+                    .ok_or(FsError::ArithmeticOverflow)?;
+                let ino = (u64::from(ag) << shift) | u64::from(ag_ino);
+                let start = usize::try_from(slot)
+                    .ok()
+                    .and_then(|slot| slot.checked_mul(inode_size))
+                    .ok_or(FsError::ArithmeticOverflow)?;
+                let end = start
+                    .checked_add(inode_size)
+                    .ok_or(FsError::ArithmeticOverflow)?;
+                let target = raw.get_mut(start..end).ok_or(FsError::BufferTooSmall)?;
+                init_free_inode(target, self.sb.is_v5(), ino, self.sb.metadata_uuid())?;
+            }
+            write_exact_at(self.device.as_ref(), offset, &raw, self.filesystem_size)?;
+        }
+        self.device.flush().map_err(|_| FsError::DiskError)
     }
 
     /// Mark an inode free in its existing chunk.
@@ -229,7 +431,10 @@ impl InodeAllocator {
         let index = state
             .ibt_records
             .iter()
-            .position(|record| ag_ino >= record.start_ino() && ag_ino < record.start_ino() + 64)
+            .position(|record| {
+                u64::from(ag_ino) >= u64::from(record.start_ino())
+                    && u64::from(ag_ino) < u64::from(record.start_ino()) + 64
+            })
             .ok_or(FsError::InodeNotFound)?;
         let in_chunk = ag_ino - state.ibt_records[index].start_ino();
         if !state.ibt_records[index].free(in_chunk) {
@@ -254,11 +459,6 @@ impl InodeAllocator {
                 .unwrap_or(state.fibt_records.len());
             state.fibt_records.insert(insert_at, record);
         }
-        state.agi.inode_count = state
-            .agi
-            .inode_count
-            .checked_sub(1)
-            .ok_or(FsError::Corrupted)?;
         state.agi.free_inode_count = state
             .agi
             .free_inode_count
@@ -266,7 +466,6 @@ impl InodeAllocator {
             .ok_or(FsError::Corrupted)?;
         state.dirty = true;
         self.free_inode_delta += 1;
-        self.inode_count_delta += 1;
         Ok(())
     }
 
@@ -638,6 +837,43 @@ mod tests {
         }
     }
 
+    struct MemoryDevice {
+        data: std::sync::Mutex<Vec<u8>>,
+    }
+
+    impl MemoryDevice {
+        fn new(size: usize) -> Arc<Self> {
+            Arc::new(Self {
+                data: std::sync::Mutex::new(vec![0u8; size]),
+            })
+        }
+
+        fn read(&self, offset: usize, len: usize) -> Vec<u8> {
+            self.data.lock().unwrap()[offset..offset + len].to_vec()
+        }
+    }
+
+    impl BlockDevice for MemoryDevice {
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> FsResult<usize> {
+            let data = self.data.lock().unwrap();
+            let offset = usize::try_from(offset).map_err(|_| FsError::InvalidArgument)?;
+            let len = buf.len().min(data.len().saturating_sub(offset));
+            buf[..len].copy_from_slice(&data[offset..offset + len]);
+            Ok(len)
+        }
+
+        fn write_at(&self, offset: u64, input: &[u8]) -> FsResult<usize> {
+            let mut data = self.data.lock().unwrap();
+            let offset = usize::try_from(offset).map_err(|_| FsError::InvalidArgument)?;
+            data[offset..offset + input.len()].copy_from_slice(input);
+            Ok(input.len())
+        }
+
+        fn size(&self) -> u64 {
+            self.data.lock().unwrap().len() as u64
+        }
+    }
+
     fn test_superblock() -> Superblock {
         let mut raw = vec![0u8; xfs_rs::XFS_SB_SIZE_V4];
         raw[0..4].copy_from_slice(&xfs_rs::XFS_SB_MAGIC.to_be_bytes());
@@ -710,6 +946,43 @@ mod tests {
     }
 
     #[test]
+    fn allocating_from_an_existing_chunk_only_changes_the_free_counts() {
+        let mut allocator = allocator_with_empty_ag();
+        {
+            let state = allocator.states.get_mut(&0).unwrap();
+            state.ibt_records.push(InodeRecord::Full(InodeBtreeRec {
+                start_ino: 64,
+                free_count: 64,
+                free_bitmap: u64::MAX,
+            }));
+            // AGI count is the number of inodes that exist in chunks, not the
+            // number in use.
+            state.agi.inode_count = 64;
+            state.agi.free_inode_count = 64;
+        }
+
+        let mut blocks = BlockAllocator::new(Arc::new(NoIoDevice), test_superblock()).unwrap();
+        let ino = allocator.allocate_inode(&mut blocks, false).unwrap();
+        assert_eq!(ino, 64);
+        {
+            let state = &allocator.states[&0];
+            assert_eq!(state.agi.inode_count, 64);
+            assert_eq!(state.agi.free_inode_count, 63);
+        }
+        assert_eq!(allocator.free_inode_delta(), -1);
+        assert_eq!(allocator.inode_count_delta(), 0);
+
+        allocator.free_inode(ino).unwrap();
+        {
+            let state = &allocator.states[&0];
+            assert_eq!(state.agi.inode_count, 64);
+            assert_eq!(state.agi.free_inode_count, 64);
+        }
+        assert_eq!(allocator.free_inode_delta(), 0);
+        assert_eq!(allocator.inode_count_delta(), 0);
+    }
+
+    #[test]
     fn unlinked_lists_reject_cycles_and_out_of_range_inodes() {
         let mut allocator = allocator_with_empty_ag();
         allocator.states.get_mut(&0).unwrap().agi.unlinked[0] = 128;
@@ -735,5 +1008,107 @@ mod tests {
             cross_bucket.insert_unlinked_inode(0, 256),
             Err(FsError::Corrupted)
         ));
+    }
+
+    #[test]
+    fn chunk_geometry_follows_inode_size() {
+        let mut sb = test_superblock();
+        // 256-byte inodes, 16 per 4 KiB block: four blocks per 64-inode chunk.
+        assert_eq!(sb.inode_size, 256);
+        assert_eq!(sb.inodes_per_block, 16);
+        {
+            let allocator = InodeAllocator::new(Arc::new(NoIoDevice), sb.clone()).unwrap();
+            assert_eq!(allocator.blocks_per_chunk().unwrap(), 4);
+            assert_eq!(allocator.chunk_alignment().unwrap(), 4);
+        }
+
+        // 512-byte inodes, 8 per block: eight blocks per chunk.
+        sb.inode_size = 512;
+        sb.inodes_per_block = 8;
+        sb.inode_log = 9;
+        sb.inode_per_block_log = 3;
+        let allocator = InodeAllocator::new(Arc::new(NoIoDevice), sb).unwrap();
+        assert_eq!(allocator.blocks_per_chunk().unwrap(), 8);
+    }
+
+    #[test]
+    fn chunk_alignment_respects_the_filesystem_inode_alignment() {
+        let mut sb = test_superblock();
+        sb.inode_align = 32;
+        let allocator = InodeAllocator::new(Arc::new(NoIoDevice), sb).unwrap();
+        assert_eq!(allocator.chunk_alignment().unwrap(), 32);
+    }
+
+    #[test]
+    fn new_chunk_records_are_full_and_valid_for_both_ibt_formats() {
+        match InodeAllocator::new_chunk_record(1024, false).unwrap() {
+            InodeRecord::Full(record) => {
+                assert_eq!(record.start_ino, 1024);
+                assert_eq!(record.free_count, XFS_INODES_PER_CHUNK);
+                assert_eq!(record.free_bitmap, u64::MAX);
+            }
+            other => panic!("unexpected record {other:?}"),
+        }
+        match InodeAllocator::new_chunk_record(1024, true).unwrap() {
+            InodeRecord::Sparse(record) => {
+                assert_eq!(record.start_ino, 1024);
+                assert_eq!(record.holemask, 0);
+                assert_eq!(record.inode_count, XFS_INODES_PER_CHUNK as u8);
+                assert_eq!(record.free_count, XFS_INODES_PER_CHUNK as u8);
+                record.validate().unwrap();
+            }
+            other => panic!("unexpected record {other:?}"),
+        }
+    }
+
+    #[test]
+    fn initialized_chunk_writes_a_valid_inode_in_every_slot() {
+        let device = MemoryDevice::new(1 << 20);
+        let allocator = InodeAllocator::new(device.clone(), test_superblock()).unwrap();
+        // AG 0, block 64: 16 inodes per block, four blocks per chunk.
+        allocator.initialize_inode_chunk(0, 64).unwrap();
+
+        let inode_size = 256;
+        for index in 0..XFS_INODES_PER_CHUNK {
+            let block = 64 + index / 16;
+            let slot = (index % 16) as usize;
+            let offset = block as usize * 4096 + slot * inode_size;
+            let raw = device.read(offset, inode_size);
+            let inode = Inode::parse(&raw, inode_size).unwrap();
+            assert_eq!(inode.core.version, 2);
+            assert_eq!(inode.core.next_unlinked, 0xFFFF_FFFF);
+            assert_eq!(inode.core.mode, 0);
+        }
+    }
+
+    #[test]
+    fn registering_a_new_chunk_makes_its_inodes_allocatable() {
+        let mut allocator = allocator_with_empty_ag();
+        allocator.register_new_chunk(0, 1024, false).unwrap();
+        {
+            let state = &allocator.states[&0];
+            assert_eq!(state.agi.inode_count, XFS_INODES_PER_CHUNK);
+            assert_eq!(state.agi.free_inode_count, XFS_INODES_PER_CHUNK);
+            assert_eq!(state.agi.recent_inode, 1024);
+            assert_eq!(state.ibt_records.len(), 1);
+        }
+        assert_eq!(
+            allocator.inode_count_delta(),
+            i128::from(XFS_INODES_PER_CHUNK)
+        );
+        assert_eq!(
+            allocator.free_inode_delta(),
+            i128::from(XFS_INODES_PER_CHUNK)
+        );
+
+        let mut blocks = BlockAllocator::new(Arc::new(NoIoDevice), test_superblock()).unwrap();
+        let ino = allocator.allocate_inode(&mut blocks, false).unwrap();
+        assert_eq!(ino, 1024);
+        assert_eq!(allocator.states[&0].agi.free_inode_count, 63);
+        assert_eq!(allocator.free_inode_delta(), 63);
+        assert_eq!(
+            allocator.inode_count_delta(),
+            i128::from(XFS_INODES_PER_CHUNK)
+        );
     }
 }

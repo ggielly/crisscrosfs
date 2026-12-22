@@ -13,7 +13,7 @@ CrissCrossFS is an experimental XFS filesystem driver for Windows, written in Ru
 - Transactional image-file writes with XFS log-v2 buffer/inode records, dirty bitmaps, tail advancement, group commit, and recovery
 - Per-inode locking and bounded delayed allocation with explicit flush-on-close/sync
 - POSIX access-ACL to Windows DACL mapping (read-only ACL mutation)
-- BNO/CNT and existing-chunk INOBT/FINOBT allocation
+- BNO/CNT and INOBT/FINOBT allocation, including new inode-chunk creation
 - Local/extent/B+tree file writes, sparse holes, truncate, and timestamps
 - File/directory/symlink creation, hard links, unlink, and rename
 - Shortform, block, single-leaf, and bounded single-level node directories
@@ -80,7 +80,7 @@ Use `--case-insensitive` to accept case-insensitive lookup (ambiguous names are 
 
 The writer fails closed rather than silently producing incomplete metadata:
 
-- New physical inode-cluster allocation is not implemented; only free inodes in existing chunks are reused.
+- A new inode chunk is only created when the existing INOBT/FINOBT can hold its record without growing; inode B+tree block allocation is not implemented. The chunk's inode images are written and flushed before the transaction that links them commits, so a crash before that commit leaves inode bytes only in still-free space.
 - Realtime or quota-enabled filesystems and RMAP-backed allocation groups are rejected.
 - REFCOUNBT is validated as a single leaf; shared and CoW staging extents are rejected, and refcount records are not mutated.
 - Directory rebuilding supports one LEAF1 or one DA-node level with one free-index block. Larger node trees fail with `NotSupported`.

@@ -674,6 +674,29 @@ pub fn create_empty_inode_core_at(
     })
 }
 
+/// Initialize one never-used on-disk inode inside a newly allocated chunk.
+///
+/// This mirrors what the XFS kernel writes when it creates an inode chunk:
+/// only the magic, version, next-unlinked pointer and (on v5) the inode
+/// number, metadata UUID and CRC are set; every other field is zero. The
+/// inode is free according to the INOBT/FINOBT bitmap, not according to its
+/// own contents.
+pub fn init_free_inode(raw: &mut [u8], is_v5: bool, ino: u64, uuid: [u8; 16]) -> FsResult<()> {
+    if raw.len() < XFS_MIN_INODE_SIZE {
+        return Err(FsError::BufferTooSmall);
+    }
+    raw.fill(0);
+    raw[0..2].copy_from_slice(&XFS_DINODE_MAGIC.to_be_bytes());
+    raw[4] = if is_v5 { 3 } else { 2 };
+    raw[0x60..0x64].copy_from_slice(&0xFFFF_FFFFu32.to_be_bytes());
+    if is_v5 {
+        raw[0x98..0xA0].copy_from_slice(&ino.to_be_bytes());
+        raw[0xA0..0xB0].copy_from_slice(&uuid);
+        crate::crc::recalculate_crc_le(raw, 0x64).ok_or(FsError::BufferTooSmall)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -828,6 +851,28 @@ mod tests {
         assert!(!record.free_inode(8));
         let raw = record.to_bytes();
         assert_eq!(SparseInodeBtreeRec::parse(&raw).unwrap(), record);
+    }
+
+    #[test]
+    fn initialized_chunk_inode_is_a_valid_free_v5_inode() {
+        let uuid = [0xC3; 16];
+        let mut raw = vec![0xAAu8; 512];
+        init_free_inode(&mut raw, true, 4242, uuid).unwrap();
+        let inode = crate::Inode::parse(&raw, 512).unwrap();
+        assert_eq!(inode.core.magic, XFS_DINODE_MAGIC);
+        assert_eq!(inode.core.version, 3);
+        assert_eq!(inode.core.mode, 0);
+        assert_eq!(inode.core.next_unlinked, 0xFFFF_FFFF);
+        assert_eq!(inode.core.ino, 4242);
+        assert_eq!(inode.core.uuid, uuid);
+        assert!(inode.verify_crc(&raw, 512).is_ok());
+
+        // v4 inodes carry no inode number, UUID or CRC.
+        let mut v4 = vec![0u8; 256];
+        init_free_inode(&mut v4, false, 7, uuid).unwrap();
+        let inode = crate::Inode::parse(&v4, 256).unwrap();
+        assert_eq!(inode.core.version, 2);
+        assert_eq!(inode.core.next_unlinked, 0xFFFF_FFFF);
     }
 
     #[test]

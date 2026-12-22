@@ -796,7 +796,10 @@ impl WriteContext<'_> {
         }
 
         let is_dir = mode & S_IFDIR as u32 != 0;
-        let ino = self.inode_allocator.allocate_inode(is_dir)?;
+        let mut batch = WriteBatch::new();
+        let ino = self
+            .inode_allocator
+            .allocate_inode(&mut self.allocator, is_dir)?;
         let location = self.inode_location(ino)?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -853,7 +856,6 @@ impl WriteContext<'_> {
         };
         let entry = NewDirEntry::new(name.as_bytes(), ino, file_type);
 
-        let mut batch = WriteBatch::new();
         self.add_directory_entry(&mut batch, parent_ino, parent_location, &mut parent, &entry)?;
         if is_dir {
             parent.core.nlink = parent

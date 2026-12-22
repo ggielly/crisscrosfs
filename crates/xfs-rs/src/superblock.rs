@@ -156,6 +156,11 @@ pub struct Superblock {
     pub log_sector_size: u16,
     /// Log stripe unit in basic blocks.
     pub log_unit: u32,
+    /// Inode chunk alignment in filesystem blocks (`sb_inoalignmt`).
+    ///
+    /// Zero means the filesystem does not require a particular alignment for
+    /// newly allocated inode chunks.
+    pub inode_align: u32,
 
     // ─── V4 Extended Features (offset 0x0C8) ───────────────────────────
     /// v4 `sb_features2` flags (e.g. ftype).
@@ -291,6 +296,7 @@ impl Superblock {
         let log_sector_log = local[0x0C1];
         let log_sector_size = local_slice.be_u16(0x0C2)?;
         let log_unit = local_slice.be_u32(0x0C4)?;
+        let inode_align = local_slice.be_u32(0x0B4)?;
         let features2 = local_slice.be_u32(0x0C8)?;
 
         // The version nibble (not the whole versionnum word, which contains
@@ -376,6 +382,7 @@ impl Superblock {
             log_sector_log,
             log_sector_size,
             log_unit,
+            inode_align,
             features2,
             features_compat,
             features_ro_compat,
@@ -735,6 +742,7 @@ impl Superblock {
         buf[0x0C1] = self.log_sector_log;
         buf[0x0C2..0x0C4].copy_from_slice(&self.log_sector_size.to_be_bytes());
         buf[0x0C4..0x0C8].copy_from_slice(&self.log_unit.to_be_bytes());
+        buf[0x0B4..0x0B8].copy_from_slice(&self.inode_align.to_be_bytes());
 
         // V5 fields
         if self.is_v5() {
@@ -768,6 +776,7 @@ impl Superblock {
         let encoded = self.to_bytes();
         let mut sector = raw[..sector_size].to_vec();
         sector[..0xA0].copy_from_slice(&encoded[..0xA0]);
+        sector[0xB4..0xB8].copy_from_slice(&encoded[0xB4..0xB8]);
         sector[0xC0..0xC8].copy_from_slice(&encoded[0xC0..0xC8]);
         sector[0xC8..0xCC].copy_from_slice(&encoded[0xC8..0xCC]);
         if self.is_v5() {
@@ -895,6 +904,15 @@ mod tests {
             Superblock::parse(&buf),
             Err(FsError::BufferTooSmall)
         ));
+    }
+
+    #[test]
+    fn inode_chunk_alignment_is_parsed_and_serialized() {
+        let mut buf = valid_superblock_buffer(XFS_SB_VERSION_4, XFS_SB_SIZE_V4);
+        buf[0xB4..0xB8].copy_from_slice(&8u32.to_be_bytes());
+        let sb = Superblock::parse(&buf).unwrap();
+        assert_eq!(sb.inode_align, 8);
+        assert_eq!(&sb.to_bytes()[0xB4..0xB8], &8u32.to_be_bytes());
     }
 
     #[test]
