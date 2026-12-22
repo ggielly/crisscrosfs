@@ -97,6 +97,9 @@ pub struct XfsVfs {
     /// Open-handle pins protect unlinked inodes until their final close.
     pinned_inodes: Mutex<HashMap<u64, usize>>,
     case_insensitive_lookup: AtomicBool,
+    /// Test hook: pretend the attribute extent array never fits.
+    #[cfg(feature = "test-hooks")]
+    force_attr_btree: AtomicBool,
 
     /// Cached superblock free-space counters updated after each transaction.
     free_blocks: AtomicU64,
@@ -263,6 +266,8 @@ impl XfsVfs {
             allocators: Mutex::new(allocators),
             pinned_inodes: Mutex::new(HashMap::new()),
             case_insensitive_lookup: AtomicBool::new(false),
+            #[cfg(feature = "test-hooks")]
+            force_attr_btree: AtomicBool::new(false),
             free_blocks,
             free_inodes,
             allocated_inodes,
@@ -465,6 +470,13 @@ impl XfsVfs {
     }
 
     /// Append a clean unmount record after all metadata is durable.
+    /// Force the attribute mutation path to use a bmbt fork.
+    #[cfg(feature = "test-hooks")]
+    pub fn force_attr_btree_for_test(&self) {
+        self.force_attr_btree
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     pub fn shutdown(&self) -> FsResult<()> {
         let _guard = self.metadata_lock.write();
         if self.capabilities.read_only {
@@ -524,6 +536,10 @@ impl XfsVfs {
             dirty_directories: Default::default(),
             dirty_blocks: Default::default(),
             pinned_inodes,
+            #[cfg(feature = "test-hooks")]
+            force_attr_btree: self
+                .force_attr_btree
+                .load(std::sync::atomic::Ordering::SeqCst),
             superblock_staged: false,
         };
         let result = operation(&mut writer);

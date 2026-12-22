@@ -301,6 +301,9 @@ pub(crate) struct WriteContext<'a> {
     /// changed, the cached volume counters must not be overwritten with the
     /// (possibly stale) superblock this context was created from.
     pub superblock_staged: bool,
+    /// Test hook: pretend the attribute extent array never fits.
+    #[cfg(feature = "test-hooks")]
+    pub force_attr_btree: bool,
 }
 
 impl VfsBlockReader for WriteContext<'_> {
@@ -1240,7 +1243,17 @@ impl WriteContext<'_> {
                 .checked_sub(core_size)
                 .and_then(|value| value.checked_sub(usize::from(min_forkoff) * 8))
                 .ok_or(FsError::NoSpace)?;
-            if extent_array.len() <= attr_capacity {
+            let force_btree = {
+                #[cfg(feature = "test-hooks")]
+                {
+                    self.force_attr_btree
+                }
+                #[cfg(not(feature = "test-hooks"))]
+                {
+                    false
+                }
+            };
+            if extent_array.len() <= attr_capacity && !force_btree {
                 fork_image = extent_array;
                 chosen_format = xfs_rs::InodeFormat::Extents.to_u8();
                 self.free_bmbt_blocks(ino, &old_bmbt_blocks)?;
