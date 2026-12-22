@@ -63,9 +63,9 @@ impl BlockDevice for FileDevice {
     }
 }
 
-/// Read a shortform directory's stored ".." entry directly from the image.
-/// `readdir` deliberately hides the "." and ".." entries.
-fn shortform_parent(path: &Path, ino: u64) -> Option<u64> {
+/// Read one inode directly from the image: superblock, parsed inode, raw
+/// bytes and inode size.
+fn raw_inode(path: &Path, ino: u64) -> Option<(xfs_rs::Superblock, xfs_rs::Inode, Vec<u8>, usize)> {
     let mut file = File::open(path).ok()?;
     let mut sb_raw = vec![0u8; 512];
     file.read_exact(&mut sb_raw).ok()?;
@@ -81,9 +81,17 @@ fn shortform_parent(path: &Path, ino: u64) -> Option<u64> {
         .checked_mul(u64::from(sb.block_size))?
         .checked_add(slot.checked_mul(u64::from(sb.inode_size))?)?;
     file.seek(SeekFrom::Start(offset)).ok()?;
-    let mut raw = vec![0u8; sb.inode_size as usize];
+    let inode_size = sb.inode_size as usize;
+    let mut raw = vec![0u8; inode_size];
     file.read_exact(&mut raw).ok()?;
-    let inode = xfs_rs::Inode::parse(&raw, sb.inode_size as usize).ok()?;
+    let inode = xfs_rs::Inode::parse(&raw, inode_size).ok()?;
+    Some((sb, inode, raw, inode_size))
+}
+
+/// Read a shortform directory's stored ".." entry directly from the image.
+/// `readdir` deliberately hides the "." and ".." entries.
+fn shortform_parent(path: &Path, ino: u64) -> Option<u64> {
+    let (sb, inode, ..) = raw_inode(path, ino)?;
     match inode.data_fork {
         xfs_rs::DataFork::Local(data) => {
             let (_, entries) =
@@ -95,6 +103,17 @@ fn shortform_parent(path: &Path, ino: u64) -> Option<u64> {
         }
         _ => None,
     }
+}
+
+/// Raw attribute-fork bytes of an inode, if it has one.
+fn attribute_fork(path: &Path, ino: u64) -> Option<Vec<u8>> {
+    let (_, inode, raw, inode_size) = raw_inode(path, ino)?;
+    inode
+        .core
+        .attr_fork_bytes(&raw, inode_size)
+        .ok()
+        .flatten()
+        .map(<[u8]>::to_vec)
 }
 
 fn fixture_path() -> Option<PathBuf> {
@@ -754,6 +773,11 @@ fn writable_image_overwrites_inline_and_extent_files_and_recovers_cleanly() {
     assert!(!fs.capabilities().read_only);
 
     let hello = resolve(&fs, "/hello.txt");
+    let hello_attribute = attribute_fork(temp.path(), hello);
+    assert!(
+        hello_attribute.is_some(),
+        "fixture hello.txt should carry its user attribute"
+    );
     assert_eq!(fs.write(hello, 0, b"Written by Rust\n").unwrap(), 16);
     assert_eq!(read_all(&fs, hello, 16), b"Written by Rust\n");
 
@@ -980,6 +1004,11 @@ fn writable_image_overwrites_inline_and_extent_files_and_recovers_cleanly() {
         created.ino
     );
     assert_eq!(reopened.readlink(symlink.ino).unwrap(), "new.txt");
+    assert_eq!(
+        attribute_fork(temp.path(), hello),
+        hello_attribute,
+        "rewriting an inode must preserve its attribute fork"
+    );
 }
 
 /// The fixture root contains `special.fifo`. Creating entries there used to
