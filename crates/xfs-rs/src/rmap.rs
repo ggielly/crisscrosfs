@@ -371,24 +371,46 @@ impl RmapTree {
         let end = start
             .checked_add(count)
             .ok_or(FsError::ArithmeticOverflow)?;
+        // Data-fork records advance their offset with the file block; metadata
+        // owners (negative, high bit set) keep one offset for all their blocks.
+        let metadata = owner & (1u64 << 63) != 0;
         let index = self
             .records
             .iter()
             .position(|record| {
-                record.owner == owner
-                    && record.offset == offset
-                    && record.start_block <= start
-                    && record.end().is_some_and(|record_end| record_end >= end)
+                if record.owner != owner
+                    || record.start_block > start
+                    || !record.end().is_some_and(|record_end| record_end >= end)
+                {
+                    return false;
+                }
+                if metadata {
+                    record.offset == offset
+                } else {
+                    record
+                        .offset
+                        .saturating_add(u64::from(start - record.start_block))
+                        == offset
+                }
             })
             .ok_or(FsError::Corrupted)?;
         let record = self.records.remove(index);
         let record_end = record.end().ok_or(FsError::ArithmeticOverflow)?;
         if record_end > end {
+            let right_offset = if metadata {
+                record.offset
+            } else {
+                record
+                    .offset
+                    .checked_add(u64::from(end - record.start_block))
+                    .ok_or(FsError::ArithmeticOverflow)?
+            };
             self.records.insert(
                 index,
                 RmapRec {
                     start_block: end,
                     block_count: record_end - end,
+                    offset: right_offset,
                     ..record
                 },
             );
@@ -792,17 +814,38 @@ mod tests {
         assert_eq!(tree.records[0].block_count, 8);
         assert!(tree.add(10, 2, 9, 0).is_err());
 
-        tree.remove(12, 4, 7, 0).unwrap();
+        // Data-fork offsets advance with the file block.
+        tree.remove(12, 4, 7, 2).unwrap();
         assert_eq!(tree.records.len(), 2);
         assert_eq!(
-            (tree.records[0].start_block, tree.records[0].block_count),
-            (10, 2)
+            (
+                tree.records[0].start_block,
+                tree.records[0].block_count,
+                tree.records[0].offset
+            ),
+            (10, 2, 0)
         );
         assert_eq!(
-            (tree.records[1].start_block, tree.records[1].block_count),
-            (16, 2)
+            (
+                tree.records[1].start_block,
+                tree.records[1].block_count,
+                tree.records[1].offset
+            ),
+            (16, 2, 6)
         );
-        assert!(tree.remove(12, 4, 7, 0).is_err());
+        assert!(tree.remove(12, 4, 7, 2).is_err());
+
+        // Metadata owners keep a constant offset.
+        tree.add(30, 4, crate::XFS_RMAP_OWN_AG, 0).unwrap();
+        tree.remove(31, 2, crate::XFS_RMAP_OWN_AG, 0).unwrap();
+        assert_eq!(
+            tree.records
+                .iter()
+                .filter(|record| record.owner == crate::XFS_RMAP_OWN_AG)
+                .map(|record| (record.start_block, record.block_count, record.offset))
+                .collect::<Vec<_>>(),
+            vec![(30, 1, 0), (33, 1, 0)]
+        );
     }
 
     #[test]
