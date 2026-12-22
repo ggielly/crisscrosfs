@@ -830,10 +830,26 @@ impl WriteContext<'_> {
                 i8count: u8::from(parent_ino > u32::MAX as u64),
                 parent: parent_ino,
             };
-            DataFork::Local(xfs_rs::dir_write::serialize_shortform_header(
+            let mut data = xfs_rs::dir_write::serialize_shortform_header(
                 &header,
                 parent_ino > u32::MAX as u64,
-            ))
+            );
+            // XFS directories always contain "." and ".."; readers hide them
+            // but other tools and parent updates rely on them.
+            for entry in [
+                NewDirEntry::new(b".", ino, DirFileType::Directory),
+                NewDirEntry::new(b"..", parent_ino, DirFileType::Directory),
+            ] {
+                data = add_shortform_entry(
+                    &data,
+                    &entry,
+                    parent_ino,
+                    self.superblock.is_v5(),
+                    self.superblock.has_ftype(),
+                    core.data_fork_size(location.inode_size),
+                )?;
+            }
+            DataFork::Local(data)
         } else if let Some(target) = symlink_target {
             if target.len() > core.data_fork_size(location.inode_size) {
                 return Err(FsError::NotImplemented);
@@ -1261,6 +1277,168 @@ impl WriteContext<'_> {
         Ok(())
     }
 
+    /// Swap two existing directory entries (`RENAME_EXCHANGE`).
+    ///
+    /// Both names must exist and be of the same kind (file or directory).
+    /// Exchanging a directory with one of its ancestors is rejected. Parent
+    /// link counts do not change because each parent keeps the same number of
+    /// subdirectories; only the moved directories' `..` entries are updated.
+    fn exchange_inode_entries(
+        &mut self,
+        old_parent: u64,
+        old_name: &str,
+        new_parent: u64,
+        new_name: &str,
+    ) -> FsResult<Option<VfsFileInfo>> {
+        validate_name(old_name)?;
+        validate_name(new_name)?;
+        if old_parent == new_parent && old_name == new_name {
+            return Ok(None);
+        }
+        let old_location = self.inode_location(old_parent)?;
+        let new_location = self.inode_location(new_parent)?;
+        let mut old_parent_inode = self.read_inode(old_parent, old_location)?;
+        let mut new_parent_inode = if old_parent == new_parent {
+            old_parent_inode.clone()
+        } else {
+            self.read_inode(new_parent, new_location)?
+        };
+        if !old_parent_inode.core.is_dir() || !new_parent_inode.core.is_dir() {
+            return Err(FsError::NotADirectory);
+        }
+        let source = self
+            .logical_entries(old_parent, &old_parent_inode)?
+            .into_iter()
+            .find(|entry| entry.name == old_name.as_bytes())
+            .ok_or(FsError::NotFound)?;
+        let destination = self
+            .logical_entries(new_parent, &new_parent_inode)?
+            .into_iter()
+            .find(|entry| entry.name == new_name.as_bytes())
+            .ok_or(FsError::NotFound)?;
+        if source.inode == destination.inode {
+            return Ok(None);
+        }
+        if source.inode == self.superblock.root_inode
+            || destination.inode == self.superblock.root_inode
+        {
+            return Err(FsError::InvalidArgument);
+        }
+        let source_location = self.inode_location(source.inode)?;
+        let destination_location = self.inode_location(destination.inode)?;
+        let mut source_inode = self.read_inode(source.inode, source_location)?;
+        let mut destination_inode = self.read_inode(destination.inode, destination_location)?;
+        if source_inode.core.is_dir() != destination_inode.core.is_dir() {
+            return Err(FsError::InvalidArgument);
+        }
+        if source_inode.core.is_dir()
+            && (self.is_descendant(source.inode, new_parent)?
+                || self.is_descendant(destination.inode, old_parent)?)
+        {
+            return Err(FsError::InvalidArgument);
+        }
+        let mut batch = WriteBatch::new();
+        self.remove_directory_entry(
+            &mut batch,
+            old_parent,
+            &mut old_parent_inode,
+            old_name,
+            source.inode,
+        )?;
+        if old_parent == new_parent {
+            // One parent image: the second removal must observe the first
+            // one's rebuilt directory.
+            self.remove_directory_entry(
+                &mut batch,
+                new_parent,
+                &mut old_parent_inode,
+                new_name,
+                destination.inode,
+            )?;
+            self.add_directory_entry(
+                &mut batch,
+                old_parent,
+                old_location,
+                &mut old_parent_inode,
+                &NewDirEntry::new(
+                    old_name.as_bytes(),
+                    destination.inode,
+                    destination.file_type,
+                ),
+            )?;
+            self.add_directory_entry(
+                &mut batch,
+                new_parent,
+                new_location,
+                &mut old_parent_inode,
+                &NewDirEntry::new(new_name.as_bytes(), source.inode, source.file_type),
+            )?;
+            new_parent_inode = old_parent_inode.clone();
+        } else {
+            self.remove_directory_entry(
+                &mut batch,
+                new_parent,
+                &mut new_parent_inode,
+                new_name,
+                destination.inode,
+            )?;
+            self.add_directory_entry(
+                &mut batch,
+                old_parent,
+                old_location,
+                &mut old_parent_inode,
+                &NewDirEntry::new(
+                    old_name.as_bytes(),
+                    destination.inode,
+                    destination.file_type,
+                ),
+            )?;
+            self.add_directory_entry(
+                &mut batch,
+                new_parent,
+                new_location,
+                &mut new_parent_inode,
+                &NewDirEntry::new(new_name.as_bytes(), source.inode, source.file_type),
+            )?;
+            if source_inode.core.is_dir() {
+                self.set_directory_parent(
+                    &mut batch,
+                    source.inode,
+                    source_location,
+                    &mut source_inode,
+                    new_parent,
+                )?;
+                self.set_directory_parent(
+                    &mut batch,
+                    destination.inode,
+                    destination_location,
+                    &mut destination_inode,
+                    old_parent,
+                )?;
+            }
+        }
+        let bigtime = self.superblock.has_bigtime();
+        touch_inode(&mut source_inode.core, bigtime, false, false, true)?;
+        touch_inode(&mut destination_inode.core, bigtime, false, false, true)?;
+        touch_inode(&mut old_parent_inode.core, bigtime, false, true, true)?;
+        if old_parent != new_parent {
+            touch_inode(&mut new_parent_inode.core, bigtime, false, true, true)?;
+        }
+        self.stage_inode(&mut batch, source.inode, source_location, &source_inode)?;
+        self.stage_inode(
+            &mut batch,
+            destination.inode,
+            destination_location,
+            &destination_inode,
+        )?;
+        self.stage_inode(&mut batch, old_parent, old_location, &old_parent_inode)?;
+        if old_parent != new_parent {
+            self.stage_inode(&mut batch, new_parent, new_location, &new_parent_inode)?;
+        }
+        self.commit_batch(&mut batch)?;
+        Ok(None)
+    }
+
     /// Atomically rename a directory entry, optionally replacing an existing
     /// non-directory or empty directory.
     pub fn rename_inode(
@@ -1272,7 +1450,7 @@ impl WriteContext<'_> {
         flags: RenameFlags,
     ) -> FsResult<Option<VfsFileInfo>> {
         if flags.exchange {
-            return Err(FsError::NotSupported);
+            return self.exchange_inode_entries(old_parent, old_name, new_parent, new_name);
         }
         validate_name(old_name)?;
         validate_name(new_name)?;
@@ -1549,6 +1727,13 @@ impl WriteContext<'_> {
                     use_64,
                 );
                 for entry in entries {
+                    // The header carries the new parent, but the ".." entry
+                    // itself is stored in the payload and must move too.
+                    let entry = if entry.name == b".." {
+                        NewDirEntry::new(b"..", new_parent, DirFileType::Directory)
+                    } else {
+                        entry
+                    };
                     rebuilt = add_shortform_entry(
                         &rebuilt,
                         &entry,
@@ -1895,8 +2080,12 @@ impl WriteContext<'_> {
                         Ok(())
                     }
                     Err(FsError::NoSpace) => {
+                        // The block builder writes "." and ".." itself.
                         let mut entries =
-                            Self::shortform_entries(&data, self.superblock.has_ftype())?;
+                            Self::shortform_entries(&data, self.superblock.has_ftype())?
+                                .into_iter()
+                                .filter(|existing| existing.name != b"." && existing.name != b"..")
+                                .collect::<Vec<_>>();
                         entries.push(entry.clone());
                         let directory_parent = ShortformHeader::parse(&data)?.parent;
                         let probe = build_block_directory(

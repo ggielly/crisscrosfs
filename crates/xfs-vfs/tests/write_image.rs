@@ -63,6 +63,40 @@ impl BlockDevice for FileDevice {
     }
 }
 
+/// Read a shortform directory's stored ".." entry directly from the image.
+/// `readdir` deliberately hides the "." and ".." entries.
+fn shortform_parent(path: &Path, ino: u64) -> Option<u64> {
+    let mut file = File::open(path).ok()?;
+    let mut sb_raw = vec![0u8; 512];
+    file.read_exact(&mut sb_raw).ok()?;
+    let sb = xfs_rs::Superblock::parse(&sb_raw).ok()?;
+    let shift = u32::from(sb.ag_block_log) + u32::from(sb.inode_per_block_log);
+    let ag = ino >> shift;
+    let ag_ino = ino & ((1u64 << shift) - 1);
+    let block = ag
+        .checked_mul(u64::from(sb.ag_blocks))?
+        .checked_add(ag_ino >> sb.inode_per_block_log)?;
+    let slot = ag_ino & ((1u64 << sb.inode_per_block_log) - 1);
+    let offset = block
+        .checked_mul(u64::from(sb.block_size))?
+        .checked_add(slot.checked_mul(u64::from(sb.inode_size))?)?;
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut raw = vec![0u8; sb.inode_size as usize];
+    file.read_exact(&mut raw).ok()?;
+    let inode = xfs_rs::Inode::parse(&raw, sb.inode_size as usize).ok()?;
+    match inode.data_fork {
+        xfs_rs::DataFork::Local(data) => {
+            let (_, entries) =
+                xfs_rs::directory::parse_shortform_directory(&data, sb.has_ftype()).ok()?;
+            entries
+                .filter_map(Result::ok)
+                .find(|entry| entry.name_bytes() == b"..")
+                .map(|entry| entry.inode)
+        }
+        _ => None,
+    }
+}
+
 fn fixture_path() -> Option<PathBuf> {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..")
@@ -437,7 +471,7 @@ fn delalloc_read_flush_truncate_and_atomic_append() {
     // so each 1024-byte range must be uniform and every writer must appear
     // exactly once, without assuming which range belongs to which thread.
     let mut seen = std::collections::BTreeSet::new();
-    for range in appended[7..].chunks_exact(1024) {
+    for range in appended[7..].as_chunks::<1024>().0 {
         let value = range[0];
         assert!((1..=8).contains(&value), "unexpected fill byte {value}");
         assert!(
@@ -596,6 +630,58 @@ fn creating_files_past_the_free_inodes_allocates_a_new_chunk() {
         .create_file(root, "chunk-after-reopen", 0o644)
         .unwrap();
     reopened.shutdown().unwrap();
+}
+
+#[test]
+fn exchange_swaps_entries_and_updates_directory_parents() {
+    let Some(fixture) = fixture_path() else {
+        return;
+    };
+    let temp = tempfile::NamedTempFile::new().unwrap();
+    std::fs::copy(fixture, temp.path()).unwrap();
+    let Some(fs) = open_writable_fixture(temp.path()) else {
+        return;
+    };
+    let root = fs.root_inode();
+    let exchange = fs_abstraction::RenameFlags {
+        exchange: true,
+        ..Default::default()
+    };
+
+    let a = fs.create_file(root, "exchange-a.txt", 0o644).unwrap();
+    let b = fs.create_file(root, "exchange-b.txt", 0o644).unwrap();
+    fs.write(a.ino, 0, b"AAA").unwrap();
+    fs.write(b.ino, 0, b"BBB").unwrap();
+    fs.rename(root, "exchange-a.txt", root, "exchange-b.txt", exchange)
+        .unwrap();
+    // Exchange swaps the names, not the inode contents.
+    assert_eq!(fs.lookup(root, "exchange-a.txt").unwrap().ino, b.ino);
+    assert_eq!(fs.lookup(root, "exchange-b.txt").unwrap().ino, a.ino);
+    assert_eq!(read_all(&fs, b.ino, 3), b"BBB");
+    assert_eq!(read_all(&fs, a.ino, 3), b"AAA");
+
+    let d1 = fs.create_directory(root, "exchange-d1", 0o755).unwrap();
+    let d2 = fs.create_directory(root, "exchange-d2", 0o755).unwrap();
+    let x = fs.create_directory(d1.ino, "x", 0o755).unwrap();
+    let y = fs.create_directory(d2.ino, "y", 0o755).unwrap();
+    fs.rename(d1.ino, "x", d2.ino, "y", exchange).unwrap();
+    // The names stay in their directories and now point at the other inode.
+    assert_eq!(fs.lookup(d1.ino, "x").unwrap().ino, y.ino);
+    assert_eq!(fs.lookup(d2.ino, "y").unwrap().ino, x.ino);
+    assert_eq!(shortform_parent(temp.path(), y.ino), Some(d1.ino));
+    assert_eq!(shortform_parent(temp.path(), x.ino), Some(d2.ino));
+
+    // Exchanging a file with a directory is invalid.
+    let file = fs.create_file(root, "exchange-file", 0o644).unwrap();
+    assert!(matches!(
+        fs.rename(root, "exchange-file", d1.ino, "x", exchange),
+        Err(FsError::InvalidArgument)
+    ));
+    assert!(fs.lookup(root, "exchange-file").is_ok());
+    assert!(fs.lookup(d1.ino, "x").is_ok());
+    assert_eq!(file.ino, fs.lookup(root, "exchange-file").unwrap().ino);
+
+    fs.shutdown().unwrap();
 }
 
 #[test]
