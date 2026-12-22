@@ -93,7 +93,7 @@ The writer fails closed rather than silently producing incomplete metadata:
 - WinFsp `create` ignores the caller's security descriptor (ACL mutation is not supported); new files and directories use 0644/0755.
 - The async I/O worker pool and its callback queue are bounded; past the queue ceiling the dispatcher runs the work inline, so a burst of pending requests throttles instead of growing memory without limit.
 - A pathological 255-byte XFS name made mostly of invalid bytes can expand past Windows' 255 UTF-16-unit component limit and become unreachable through WinFsp.
-- Real WinFsp mount/unmount and Linux `xfs_repair` validation are still required before release.
+- Linux `xfs_repair` and Linux mount validation are still required before release. A real WinFsp mount on Windows has been exercised read-only and writable, including a crash followed by log replay.
 
 ### Log and crash recovery
 
@@ -197,7 +197,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
 ```
 
-The suite includes real XFS v5 fixtures under `test-images/`, VFS read/readdir regressions, and `crates/xfs-vfs/tests/write_image.rs`, which mutates only a disposable temporary copy. The bundled fixtures are formatted with RMAPBT enabled, which the experimental writer refuses: the write tests clear that feature bit (leaking the reverse-map blocks) in their disposable copy, while a separate test keeps asserting that an unmodified mount is rejected. Sparse-inode filesystems are supported. The write suite covers allocation, sparse writes, truncate, BMBT conversion, directory growth, namespace operations, the delalloc backpressure flush, inode-chunk growth after the existing free inodes are exhausted, clean shutdown, and read-only reopen. A real WinFsp mount in a Windows VM and Linux `xfs_repair` validation are still required before release.
+The suite includes real XFS v5 fixtures under `test-images/`, VFS read/readdir regressions, and `crates/xfs-vfs/tests/write_image.rs`, which mutates only a disposable temporary copy. The bundled fixtures are formatted with RMAPBT enabled, which the experimental writer refuses: the write tests clear that feature bit (leaking the reverse-map blocks) in their disposable copy, while a separate test keeps asserting that an unmodified mount is rejected. Sparse-inode filesystems are supported. The write suite covers allocation, sparse writes, truncate, BMBT conversion, directory growth, namespace operations, the delalloc backpressure flush, inode-chunk growth after the existing free inodes are exhausted, clean shutdown, and read-only reopen. The driver has also been mounted through WinFsp on Windows (read-only and writable, with a simulated crash and replay). Linux `xfs_repair` and a Linux mount round trip are still required before release.
 
 ## Fuzzing
 

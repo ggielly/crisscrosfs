@@ -95,6 +95,26 @@ appended to the operation they continue before decoding.
 Not implemented: `XFS_BLF_INODE_BUF` next-unlinked processing, the cancellation
 table, and per-item on-disk LSN comparison.
 
+## WinFsp smoke test (Windows)
+
+With WinFsp installed (the `WinFsp.Launcher` service runs and
+`C:\Program Files (x86)\WinFsp\bin` is on `PATH`):
+
+```powershell
+# Read-only: list and read a fixture through a drive letter.
+target\debug\crisscrossfs.exe mount --image test-images\xfs-16M.img --mount-point X:
+Get-ChildItem X:\
+Get-Content X:\hello.txt
+# Press Ctrl+C in the console to unmount.
+
+# Writable: use a disposable copy whose RMAPBT bit is cleared (the helper in
+# crates/xfs-vfs/tests/write_image.rs does this), then
+target\debug\crisscrossfs.exe mount --image writable.img --mount-point X: --rw
+Set-Content X:\winfsp-created.txt "created through WinFsp"
+# Kill the host to simulate a crash, then remount --rw; the file must reappear
+# after log replay.
+```
+
 ## Testing
 
 - Unit tests cover codecs, allocator math, transaction staging, journal
@@ -107,9 +127,10 @@ table, and per-item on-disk LSN comparison.
   the copy (the reverse-map blocks are leaked). This makes the image usable by
   the writer for testing, not `xfs_repair`-clean. One test still checks that
   the unmodified image is rejected.
-- Still required before release: `xfs_repair -n` after the write suite, a Linux
-  mount/verify/unmount round trip, a real WinFsp writable mount, and crash
-  injection between log force and metadata apply.
-- The current Windows workspace cannot run those: there is no Linux host or
-  WSL distribution, and the WinFsp kernel driver service is not installed.
-  They must be run on a machine where those are available.
+- A real WinFsp mount on Windows has been exercised: read-only listing and
+  reads, a writable mount where a file was created and read back, and a
+  simulated crash (host killed) followed by a writable remount that replayed
+  the log and exposed the file again. A clean Ctrl+C unmount is still manual.
+- Still required before release: `xfs_repair -n` after the write suite and a
+  Linux mount/verify/unmount round trip. The current workspace has no Linux
+  host or WSL distribution, so those must run elsewhere.

@@ -1,6 +1,6 @@
 # CrissCrossFS Implementation Roadmap
 
-> **Version**: 6.5
+> **Version**: 6.6
 > **Last Updated**: 2026-12-22
 > **Overall Status**: 🚧 Experimental read/write image support
 
@@ -39,7 +39,7 @@ fs-abstraction → xfs-rs → xfs-vfs → fs-winfsp-glue
 - [x] Cycle, depth, record-count, CRC, and physical-bound validation
 - [x] Real XFS v5 fixture read/readdir regressions
 - [ ] Real XFS v4 image fixture
-- [ ] WinFsp mount E2E validation in a Windows VM
+- [x] Real WinFsp mount on Windows: read-only listing/read, writable create/read, and crash followed by log replay
 
 ### Writable image mounts: experimental
 
@@ -88,14 +88,14 @@ The writer fails closed for these cases:
 - Extended-attribute mutation.
 - Physical-device writes and service auto-mount writes.
 
-### Validation still required
+### Validation status
 
-- [ ] Linux `xfs_repair -n` after the real-image write suite
-- [ ] Linux mount/read/write/unmount interoperability
-- [ ] Real WinFsp writable mount/unmount in a Windows VM
-- [ ] Crash-injection and recovery stress tests
+- [ ] Linux `xfs_repair -n` after the real-image write suite (needs a Linux host)
+- [ ] Linux mount/read/write/unmount interoperability (needs a Linux host)
+- [x] Real WinFsp writable mount (a clean Ctrl+C unmount is still unscripted; crash/replay was verified)
+- [x] Crash followed by recovery through WinFsp; systematic fault injection is still pending
 - [ ] Larger real-image directory and allocation stress tests
-- [ ] Concurrency and filesystem-full scenarios
+- [x] Filesystem-full failure and reopen; concurrent writes are covered, broader concurrency stress is still pending
 
 ---
 
@@ -121,7 +121,7 @@ The writer fails closed for these cases:
 
 1. Run `xfs_repair -n` on a disposable image after `write_image`.
 2. Mount the image on Linux and verify namespaces, data, sparse files, and clean unmount.
-3. Repeat through a real WinFsp image mount on Windows.
+3. Repeat through a real WinFsp image mount on Windows (done read-only and writable; clean unmount still manual).
 4. Add crash points between log force and metadata apply, then verify replay.
 
 ### Priority 2: bounded writer completion
