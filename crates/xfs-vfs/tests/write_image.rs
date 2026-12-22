@@ -680,6 +680,40 @@ fn windows_reserved_characters_round_trip_in_names() {
 }
 
 #[test]
+fn invalid_utf8_names_round_trip_through_the_presentation_encoding() {
+    let Some(fixture) = fixture_path() else {
+        return;
+    };
+    let temp = tempfile::NamedTempFile::new().unwrap();
+    std::fs::copy(fixture, temp.path()).unwrap();
+    let Some(fs) = open_writable_fixture(temp.path()) else {
+        return;
+    };
+    let root = fs.root_inode();
+    // Presentation of the raw bytes b"bad\xFFname.txt": \u{F001} starts an
+    // escape and "xFF" is the invalid byte in hex.
+    let name = "bad\u{F001}xFFname.txt";
+    let file = fs.create_file(root, name, 0o644).unwrap();
+    assert_eq!(fs.lookup(root, name).unwrap().ino, file.ino);
+    assert!(fs
+        .readdir(root)
+        .unwrap()
+        .iter()
+        .any(|entry| entry.ino == file.ino && entry.name == name));
+
+    // A double-escaped on-disk name would not compare equal above, so this
+    // also proves the raw byte was stored rather than the escape text.
+    let renamed = "bad\u{F001}xFFrenamed.txt";
+    fs.rename(root, name, root, renamed, Default::default())
+        .unwrap();
+    assert!(fs.lookup(root, renamed).is_ok());
+    assert!(matches!(fs.lookup(root, name), Err(FsError::NotFound)));
+    fs.unlink(root, renamed, file.ino).unwrap();
+    assert!(matches!(fs.lookup(root, renamed), Err(FsError::NotFound)));
+    fs.shutdown().unwrap();
+}
+
+#[test]
 fn unpinning_the_last_handle_reclaims_an_unlinked_inode() {
     let Some(fixture) = fixture_path() else {
         return;
