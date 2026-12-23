@@ -53,6 +53,7 @@
 //! crisscrossfs service start
 //! ```
 
+pub mod automount;
 pub mod colored_log;
 pub mod context;
 pub mod disk;
@@ -66,6 +67,9 @@ pub mod path;
 pub mod security;
 pub mod service;
 pub mod source;
+pub mod streams;
+pub mod tools;
+pub mod volume_info;
 pub mod winfsp_mount;
 
 pub use error::{Result, XfsWinfspError};

@@ -341,8 +341,8 @@ fn run_mount_thread(
     volume_params.dir_info_timeout(info_timeout_ms);
     volume_params.security_timeout(info_timeout_ms);
     volume_params.volume_info_timeout(info_timeout_ms);
-    // The VFS has no alternate streams or WSL-specific protocol support.
-    volume_params.named_streams(false);
+    // Named streams are exposed as `name:stream` and stored in user.* xattrs.
+    volume_params.named_streams(true);
     volume_params.wsl_features(false);
     // WinFsp 2.1 and winfsp-rs 0.12 can forward the caller's search expression
     // as a filtering hint. WinFsp still performs the authoritative final match.
@@ -407,7 +407,9 @@ fn run_mount_thread(
             // stop it. This must happen before signalling ready so the
             // handle is usable as soon as the caller receives it.
             {
-                let mut guard = host_arc.lock().unwrap();
+                let mut guard = host_arc
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 *guard = Some(host);
             }
 

@@ -37,6 +37,7 @@ windows = { version = "0.58", features = [
     "Win32_System_LibraryLoader",
     "Win32_System_SystemInformation",
     "Win32_System_SystemServices",
+    "Win32_System_Registry",
     "Win32_Graphics_Gdi",
     "Win32_UI_Controls",
     "Win32_UI_Controls_Dialogs",
@@ -67,6 +68,9 @@ toml = "0.9"
 
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.7"
+
+[dev-dependencies]
+tempfile = "3"
 
 [[bin]]
 name = "crisscrossfs"

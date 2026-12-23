@@ -11,6 +11,7 @@ use std::{
     time::Duration,
 };
 
+use fs_abstraction::{FsError, FsResult};
 use tracing::{error, info, warn};
 #[cfg(windows)]
 use windows_service::{
@@ -28,7 +29,8 @@ use windows_service::{
 };
 
 use crate::{
-    disk::{scan_for_xfs_disks, PhysicalDiskReader, XfsDiskInfo},
+    automount::{AutomountConfig, AutomountEngine, AutomountHost, VolumeIdentity},
+    disk::{scan_for_xfs_disks, PhysicalDiskReader},
     factory::detect_and_create,
     winfsp_mount::{start_mount, MountHandle},
 };
@@ -46,30 +48,6 @@ pub const SERVICE_DESCRIPTION: &str =
 /// Arguments the SCM must pass to the service binary.
 pub const SERVICE_LAUNCH_ARGUMENTS: [&str; 2] = ["service", "run"];
 
-/// Currently mounted XFS volumes.
-struct MountedVolume {
-    disk_info: XfsDiskInfo,
-    mount_point: String,
-    handle: MountHandle,
-}
-
-/// Internal service state.
-struct XfsServiceState {
-    /// Mounted volumes.
-    mounted_volumes: Vec<MountedVolume>,
-    /// Shutdown signal sender.
-    shutdown_tx: Option<mpsc::Sender<()>>,
-}
-
-impl XfsServiceState {
-    fn new() -> Self {
-        Self {
-            mounted_volumes: Vec::new(),
-            shutdown_tx: None,
-        }
-    }
-}
-
 #[cfg(windows)]
 define_windows_service!(ffi_service_main, service_main);
 
@@ -81,18 +59,149 @@ pub fn service_main(arguments: Vec<OsString>) {
     }
 }
 
+/// Real automount host: WinFsp mounts plus Win32 mount-point handling.
+#[cfg(windows)]
+struct WinFspAutomountHost {
+    /// Live mounts keyed by normalized UUID.
+    mounts: std::collections::BTreeMap<String, MountHandle>,
+}
+
+#[cfg(windows)]
+impl WinFspAutomountHost {
+    fn new() -> Self {
+        Self {
+            mounts: std::collections::BTreeMap::new(),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(windows)]
+impl AutomountHost for WinFspAutomountHost {
+    fn used_drive_letters(&self) -> std::collections::BTreeSet<char> {
+        use windows::Win32::Storage::FileSystem::GetLogicalDrives;
+
+        let mask = unsafe { GetLogicalDrives() };
+        (0..26u32)
+            .filter(|bit| mask & (1 << bit) != 0)
+            .filter_map(|bit| u8::try_from(bit).ok().map(|bit| (b'A' + bit) as char))
+            .collect()
+    }
+
+    fn existing_mount_point(&self, disk_path: &str) -> Option<String> {
+        // Only drive-letter device paths have a mount point Windows can hand
+        // over; a \\?\Volume{...} path is left alone.
+        let rest = disk_path.strip_prefix(r"\\.\")?;
+        let bytes = rest.as_bytes();
+        if bytes.len() == 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+            Some(rest.to_string())
+        } else {
+            None
+        }
+    }
+
+    fn take_over_mount_point(
+        &mut self,
+        _disk_path: &str,
+        mount_point: &str,
+    ) -> FsResult<Option<String>> {
+        use windows::{
+            core::PCWSTR,
+            Win32::Storage::FileSystem::{
+                DeleteVolumeMountPointW,
+                GetVolumeNameForVolumeMountPointW,
+            },
+        };
+
+        let root = format!("{mount_point}\\");
+        let root_wide = wide(&root);
+        let mut volume = [0u16; 64];
+        unsafe { GetVolumeNameForVolumeMountPointW(PCWSTR(root_wide.as_ptr()), &mut volume) }
+            .map_err(|_| FsError::DiskError)?;
+        let length = volume.iter().position(|unit| *unit == 0).unwrap_or(0);
+        let volume_name = String::from_utf16_lossy(&volume[..length]);
+        unsafe { DeleteVolumeMountPointW(PCWSTR(root_wide.as_ptr())) }
+            .map_err(|_| FsError::DiskError)?;
+        info!("Took over Windows mount point {root} ({volume_name})");
+        Ok(Some(volume_name))
+    }
+
+    fn mount(
+        &mut self,
+        volume: &VolumeIdentity,
+        mount_point: &str,
+        read_only: bool,
+    ) -> FsResult<()> {
+        if !read_only {
+            warn!(
+                "{mount_point}: read-write automount is not supported for physical volumes; \
+                 mounting read-only"
+            );
+        }
+        let device = Arc::new(
+            PhysicalDiskReader::open_by_path(&volume.disk_path).map_err(|_| FsError::DiskError)?,
+        );
+        let fs = detect_and_create(device, true)?;
+        let handle = start_mount(mount_point, fs, false).map_err(|_| FsError::DiskError)?;
+        self.mounts
+            .insert(volume.uuid.trim().to_ascii_lowercase(), handle);
+        Ok(())
+    }
+
+    fn unmount(&mut self, uuid: &str) -> FsResult<()> {
+        if let Some(handle) = self.mounts.remove(uuid) {
+            handle.stop().map_err(|_| FsError::DiskError)?;
+        }
+        Ok(())
+    }
+
+    fn restore_mount_point(&mut self, mount_point: &str, volume_name: &str) -> FsResult<()> {
+        use windows::{core::PCWSTR, Win32::Storage::FileSystem::SetVolumeMountPointW};
+
+        let root = wide(&format!("{mount_point}\\"));
+        let volume = wide(volume_name);
+        unsafe { SetVolumeMountPointW(PCWSTR(root.as_ptr()), PCWSTR(volume.as_ptr())) }
+            .map_err(|_| FsError::DiskError)?;
+        info!("Restored Windows mount point {mount_point}");
+        Ok(())
+    }
+}
+
+/// Scan the machine and reconcile the automount engine with what is present.
+#[cfg(windows)]
+fn reconcile(engine: &mut AutomountEngine<WinFspAutomountHost>) {
+    let volumes: Vec<VolumeIdentity> = scan_for_xfs_disks()
+        .into_iter()
+        .map(|info| VolumeIdentity {
+            uuid: info.uuid,
+            disk_path: info.disk_path,
+            size: info.size,
+        })
+        .collect();
+    let report = engine.reconcile(&volumes);
+    for mount_point in &report.mounted {
+        info!("Automounted {mount_point}");
+    }
+    for mount_point in &report.unmounted {
+        info!("Automatically unmounted {mount_point}");
+    }
+    for problem in &report.errors {
+        error!("{problem}");
+    }
+}
+
 /// Run the service.
 #[cfg(windows)]
 fn run_service(_arguments: Vec<OsString>) -> Result<(), Box<dyn std::error::Error>> {
     // Create shutdown channel
     let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>();
 
-    // Clone for the control handler closure; original stays in state.
+    // Clone for the control handler closure; original stays local.
     let shutdown_tx_for_handler = shutdown_tx.clone();
-
-    // Create service state
-    let mut state = XfsServiceState::new();
-    state.shutdown_tx = Some(shutdown_tx);
 
     // Register service control handler
     let status_handle = service_control_handler::register(
@@ -109,6 +218,7 @@ fn run_service(_arguments: Vec<OsString>) -> Result<(), Box<dyn std::error::Erro
             }
         },
     )?;
+    drop(shutdown_tx);
 
     // Report startup progress before the potentially long initial disk scan.
     status_handle.set_service_status(ServiceStatus {
@@ -121,7 +231,24 @@ fn run_service(_arguments: Vec<OsString>) -> Result<(), Box<dyn std::error::Erro
         process_id: None,
     })?;
 
-    scan_and_mount(&mut state);
+    let path = AutomountConfig::default_path();
+    let config = path
+        .as_deref()
+        .map(AutomountConfig::load_from)
+        .unwrap_or_default();
+    if config.enrollments.is_empty() {
+        info!(
+            "No filesystems are enrolled, so nothing will be mounted automatically. Use \
+             `crisscrossfs automount enable <uuid>` to enroll one."
+        );
+    } else {
+        info!(
+            "{} filesystem(s) enrolled for automount",
+            config.enrollments.len()
+        );
+    }
+    let mut engine = AutomountEngine::new(config, WinFspAutomountHost::new());
+    reconcile(&mut engine);
 
     status_handle.set_service_status(ServiceStatus {
         service_type: ServiceType::OWN_PROCESS,
@@ -135,20 +262,15 @@ fn run_service(_arguments: Vec<OsString>) -> Result<(), Box<dyn std::error::Erro
 
     info!("CrissCrossFS Service started");
 
-    // Main service loop
+    // Main service loop: poll for device arrivals/removals.
     loop {
         match shutdown_rx.recv_timeout(Duration::from_secs(30)) {
             Ok(()) => {
                 info!("Shutdown signal received");
                 break;
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                // Periodic rescan for new disks
-                scan_and_mount(&mut state);
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                break;
-            }
+            Err(mpsc::RecvTimeoutError::Timeout) => reconcile(&mut engine),
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
 
@@ -163,7 +285,13 @@ fn run_service(_arguments: Vec<OsString>) -> Result<(), Box<dyn std::error::Erro
     })?;
 
     // Unmount all volumes before reporting Stopped.
-    unmount_all(&mut state);
+    let report = engine.shutdown();
+    for mount_point in &report.unmounted {
+        info!("Unmounted {mount_point}");
+    }
+    for problem in &report.errors {
+        error!("{problem}");
+    }
 
     // Set service status to stopped
     status_handle.set_service_status(ServiceStatus {
@@ -178,105 +306,6 @@ fn run_service(_arguments: Vec<OsString>) -> Result<(), Box<dyn std::error::Erro
 
     info!("CrissCrossFS Service stopped");
     Ok(())
-}
-
-/// Scan for XFS disks and mount any new ones found.
-fn scan_and_mount(state: &mut XfsServiceState) {
-    info!("Scanning for XFS filesystems...");
-
-    let xfs_disks = scan_for_xfs_disks();
-
-    for disk_info in xfs_disks {
-        // Check if already mounted
-        let already_mounted = state
-            .mounted_volumes
-            .iter()
-            .any(|v| v.disk_info.disk_path == disk_info.disk_path);
-
-        if already_mounted {
-            continue;
-        }
-
-        // Find available mount point
-        let mount_point = find_available_mount_point();
-        if mount_point.is_none() {
-            warn!("No available drive letters for mounting");
-            continue;
-        }
-        let mount_point = mount_point.unwrap();
-
-        info!(
-            "Found XFS filesystem on {}, mounting as {}",
-            disk_info.disk_path, mount_point
-        );
-
-        let device = match PhysicalDiskReader::open_by_path(&disk_info.disk_path) {
-            Ok(d) => Arc::new(d),
-            Err(e) => {
-                error!("Failed to open {}: {:?}", disk_info.disk_path, e);
-                continue;
-            }
-        };
-
-        let fs = match detect_and_create(device, /* read_only = */ true) {
-            Ok(fs) => fs,
-            Err(e) => {
-                error!("Failed to create VFS for {}: {:?}", disk_info.disk_path, e);
-                continue;
-            }
-        };
-
-        let handle = match start_mount(&mount_point, fs, false) {
-            Ok(h) => h,
-            Err(e) => {
-                error!(
-                    "Failed to mount {} at {}: {:?}",
-                    disk_info.disk_path, mount_point, e
-                );
-                continue;
-            }
-        };
-
-        info!("Mounted {} at {}", disk_info.disk_path, mount_point);
-        state.mounted_volumes.push(MountedVolume {
-            disk_info,
-            mount_point,
-            handle,
-        });
-    }
-}
-
-/// Unmount all mounted volumes.
-fn unmount_all(state: &mut XfsServiceState) {
-    for volume in state.mounted_volumes.drain(..) {
-        info!(
-            "Unmounting {} from {}",
-            volume.disk_info.disk_path, volume.mount_point
-        );
-        if let Err(error) = volume.handle.stop() {
-            tracing::warn!(
-                "Unmounting {} from {} failed: {:?}",
-                volume.disk_info.disk_path,
-                volume.mount_point,
-                error
-            );
-        }
-    }
-}
-
-/// Find an available drive letter for mounting.
-fn find_available_mount_point() -> Option<String> {
-    // Check drive letters from X to Z, then A to W
-    let letters: Vec<char> = ('X'..='Z').chain('A'..='W').collect();
-
-    for letter in letters {
-        let path = format!("{}:\\", letter);
-        if !std::path::Path::new(&path).exists() {
-            return Some(format!("{}:", letter));
-        }
-    }
-
-    None
 }
 
 /// Install the service.
@@ -314,10 +343,35 @@ pub fn install_service() -> Result<(), Box<dyn std::error::Error>> {
         account_password: None,
     };
 
-    let _service = manager.create_service(&service_info, ServiceAccess::CHANGE_CONFIG)?;
+    match manager.create_service(&service_info, ServiceAccess::CHANGE_CONFIG) {
+        Ok(_service) => {}
+        Err(error) if winapi_code(&error) == Some(1073) => {
+            // ERROR_SERVICE_EXISTS
+            return Err("the CrissCrossFS service is already installed".into());
+        }
+        Err(error) if winapi_code(&error) == Some(1072) => {
+            // ERROR_SERVICE_MARKED_FOR_DELETE: a previous instance is still
+            // shutting down.
+            return Err(
+                "the previous CrissCrossFS service is still being deleted; wait a few seconds and \
+                 retry"
+                    .into(),
+            );
+        }
+        Err(error) => return Err(error.into()),
+    }
 
     info!("Service installed successfully");
     Ok(())
+}
+
+/// Raw Win32 code of a windows-service error, if any.
+#[cfg(windows)]
+fn winapi_code(error: &windows_service::Error) -> Option<i32> {
+    match error {
+        windows_service::Error::Winapi(io) => io.raw_os_error(),
+        _ => None,
+    }
 }
 
 /// Uninstall the service.
@@ -337,8 +391,23 @@ pub fn uninstall_service() -> Result<(), Box<dyn std::error::Error>> {
     // continues.
     let _ = stop_service();
 
-    let service = manager.open_service(SERVICE_NAME, ServiceAccess::DELETE)?;
-    service.delete()?;
+    let service = match manager.open_service(SERVICE_NAME, ServiceAccess::DELETE) {
+        Ok(service) => service,
+        Err(error) if winapi_code(&error) == Some(1060) => {
+            // ERROR_SERVICE_DOES_NOT_EXIST
+            info!("Service is not installed");
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    match service.delete() {
+        Ok(()) => {}
+        Err(error) if winapi_code(&error) == Some(1072) => {
+            // ERROR_SERVICE_MARKED_FOR_DELETE: deletion is already pending.
+            info!("Service is already marked for deletion");
+        }
+        Err(error) => return Err(error.into()),
+    }
 
     info!("Service uninstalled successfully");
     Ok(())
@@ -379,6 +448,27 @@ pub fn stop_service() -> Result<(), Box<dyn std::error::Error>> {
         SERVICE_NAME,
         ServiceAccess::STOP | ServiceAccess::QUERY_STATUS,
     )?;
+
+    // Right after `service start` the SCM is still in START_PENDING and
+    // rejects stop requests ("IO error in winapi call"). Wait for RUNNING.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let status = service.query_status()?;
+        match wait_step(status.current_state) {
+            WaitStep::Done => {
+                info!("Service stopped");
+                return Ok(());
+            }
+            WaitStep::Ready => break,
+            WaitStep::KeepWaiting => {
+                if std::time::Instant::now() >= deadline {
+                    return Err("Timed out waiting for the CrissCrossFS service to start".into());
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+
     let status = service.stop()?;
     if status.current_state == WinServiceState::Stopped {
         info!("Service stopped");
@@ -396,6 +486,28 @@ pub fn stop_service() -> Result<(), Box<dyn std::error::Error>> {
             return Err("Timed out waiting for CrissCrossFS service to stop".into());
         }
         std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// What to do while a service is transitioning between states.
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaitStep {
+    /// Running: control messages are accepted.
+    Ready,
+    /// Already stopped: nothing to wait for.
+    Done,
+    /// Starting or stopping: poll again.
+    KeepWaiting,
+}
+
+/// Classify a service state for [`WaitStep`].
+#[cfg(windows)]
+fn wait_step(state: WinServiceState) -> WaitStep {
+    match state {
+        WinServiceState::Running | WinServiceState::Paused => WaitStep::Ready,
+        WinServiceState::Stopped => WaitStep::Done,
+        _ => WaitStep::KeepWaiting,
     }
 }
 
@@ -458,19 +570,40 @@ mod tests {
         ));
     }
 
-    /// `find_available_mount_point` must return either `None` or a string of
-    /// the form `"X:"` (uppercase letter + colon, no trailing backslash).
+    /// The service only matches enrollments by UUID, never by disk path.
     #[test]
-    fn available_mount_point_has_correct_format() {
-        if let Some(mp) = find_available_mount_point() {
-            assert_eq!(mp.len(), 2, "mount point must be exactly 2 chars");
-            let letter = mp.chars().next().unwrap();
-            assert!(
-                letter.is_ascii_uppercase(),
-                "mount point letter must be uppercase ASCII, got '{letter}'"
-            );
-            assert_eq!(&mp[1..], ":", "mount point must end with ':'");
-        }
-        // None is valid when all 26 drive letters are occupied.
+    fn enrollments_are_matched_by_uuid() {
+        use crate::automount::{AutomountConfig, DriveChoice};
+
+        let mut config = AutomountConfig::default();
+        config.enroll("abcd-1234", DriveChoice::Auto, true).unwrap();
+        assert!(config.find("ABCD-1234").is_some());
+        assert!(config.find(r"\\.\F:").is_none());
+        assert!(config.disable("ABCD-1234"));
+        assert!(config.find("abcd-1234").is_none());
+    }
+
+    #[test]
+    fn service_states_map_to_wait_steps() {
+        assert_eq!(wait_step(WinServiceState::Running), WaitStep::Ready);
+        assert_eq!(wait_step(WinServiceState::Stopped), WaitStep::Done);
+        assert_eq!(
+            wait_step(WinServiceState::StartPending),
+            WaitStep::KeepWaiting
+        );
+        assert_eq!(
+            wait_step(WinServiceState::StopPending),
+            WaitStep::KeepWaiting
+        );
+    }
+
+    #[test]
+    fn winapi_codes_are_extracted_from_service_errors() {
+        let error = windows_service::Error::Winapi(std::io::Error::from_raw_os_error(1073));
+        assert_eq!(winapi_code(&error), Some(1073));
+        assert_eq!(
+            winapi_code(&windows_service::Error::LaunchArgumentsNotSupported),
+            None
+        );
     }
 }

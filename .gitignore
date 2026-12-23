@@ -37,3 +37,9 @@ QWEN.md
 
 # Large local-only XFS test image (regenerate on an XFS host)
 test-images/xfs-300M.img*
+
+# tokenade — per-project cache / scaffold flag / dedup refs
+.tokenade/
+
+# tokenade — legacy per-project embedding model cache (now global)
+.fastembed_cache/

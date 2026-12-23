@@ -93,6 +93,8 @@ const XFS_MAX_BLOCKSIZE: usize = 64 * 1024;
 const XFS_BLFT_SHIFT: u16 = 11;
 const XFS_BLFT_MASK: u16 = 0xF800;
 const XFS_BLF_INODE_BUF: u16 = 1;
+/// The buffer's blocks are being freed: skip it and older items for it.
+const XFS_BLF_CANCEL: u16 = 1 << 1;
 
 const H_CRC_OFFSET: usize = 32;
 const H_PREV_BLOCK_OFFSET: usize = 36;
@@ -181,6 +183,9 @@ pub struct LogBufferItem {
     pub buffer_type: LogBufferType,
     /// Whether `XFS_BLF_INODE_BUF` is set.
     pub inode_buffer: bool,
+    /// Whether `XFS_BLF_CANCEL` is set: the buffer is being freed, so neither
+    /// it nor older items for the same block may be replayed.
+    pub cancel: bool,
     /// Dirty 128-byte chunk indices. An empty list means the entire buffer.
     pub dirty_chunks: Vec<usize>,
 }
@@ -1280,7 +1285,8 @@ fn transaction_ops(tx: &LogTransaction) -> FsResult<Vec<OwnedOp>> {
                 XFS_BLF_INODE_BUF
             } else {
                 0
-            };
+            }
+            | if item.cancel { XFS_BLF_CANCEL } else { 0 };
 
         let mut blf = vec![0u8; blf_bytes];
         blf[0..2].copy_from_slice(&XFS_LI_BUF.to_ne_bytes());
@@ -1671,9 +1677,10 @@ fn decode_buffer_item(
         return Err(FsError::Corrupted);
     }
     let flags = read_u16(blf, 4, endian);
-    if flags & !(XFS_BLFT_MASK | XFS_BLF_INODE_BUF) != 0 {
+    if flags & !(XFS_BLFT_MASK | XFS_BLF_INODE_BUF | XFS_BLF_CANCEL) != 0 {
         return Err(FsError::NotSupported);
     }
+    let cancel = flags & XFS_BLF_CANCEL != 0;
     let buffer_type = LogBufferType::from_raw((flags & XFS_BLFT_MASK) >> XFS_BLFT_SHIFT)
         .ok_or(FsError::NotSupported)?;
     let blf_len = read_u16(blf, 6, endian) as usize;
@@ -1741,6 +1748,7 @@ fn decode_buffer_item(
             data,
             buffer_type,
             inode_buffer: flags & XFS_BLF_INODE_BUF != 0,
+            cancel,
             dirty_chunks,
         },
         1 + data_ops,
@@ -1942,6 +1950,7 @@ mod tests {
                 .collect(),
             buffer_type: LogBufferType::Btree,
             inode_buffer: false,
+            cancel: false,
             dirty_chunks: Vec::new(),
         }
     }
@@ -2078,6 +2087,19 @@ mod tests {
     }
 
     #[test]
+    fn cancel_flag_round_trips() {
+        let mut buffer = item(0x100, 4096, 0x10);
+        buffer.cancel = true;
+        let tx = LogTransaction {
+            tid: 7,
+            items: vec![buffer],
+            inode_items: Vec::new(),
+        };
+        let decoded = decode_record(&encode(&tx), UUID).unwrap();
+        assert!(decoded.items[0].cancel);
+    }
+
+    #[test]
     fn partial_dirty_bitmap_logs_only_changed_chunks() {
         let mut buffer = item(0x100, 4096, 0x10);
         buffer.dirty_chunks = vec![1, 3];
@@ -2105,6 +2127,7 @@ mod tests {
                     data: vec![0x5A; 8192],
                     buffer_type: LogBufferType::Agi,
                     inode_buffer: false,
+                    cancel: false,
                     dirty_chunks: Vec::new(),
                 },
                 LogBufferItem {
@@ -2112,6 +2135,7 @@ mod tests {
                     data: vec![0x3C; 512],
                     buffer_type: LogBufferType::Dino,
                     inode_buffer: true,
+                    cancel: false,
                     dirty_chunks: Vec::new(),
                 },
             ],

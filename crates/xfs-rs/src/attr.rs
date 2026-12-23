@@ -32,7 +32,8 @@ pub const XFS_ATTR_LOCAL: u8 = 0x01;
 /// Namespace flags of a shortform attribute entry.
 pub const XFS_ATTR_ROOT: u8 = 0x02;
 pub const XFS_ATTR_SECURE: u8 = 0x04;
-const XFS_ATTR_PARENT: u8 = 0x08;
+/// Parent-pointer namespace flag.
+pub const XFS_ATTR_PARENT: u8 = 0x08;
 const XFS_ATTR_INCOMPLETE: u8 = 0x80;
 const XFS_ATTR_NAMESPACE_MASK: u8 = XFS_ATTR_ROOT | XFS_ATTR_SECURE | XFS_ATTR_PARENT;
 const XFS_ATTR_KNOWN_FLAGS: u8 = XFS_ATTR_LOCAL | XFS_ATTR_NAMESPACE_MASK | XFS_ATTR_INCOMPLETE;
@@ -86,6 +87,51 @@ impl AclEntryTag {
     pub const fn is_named(self) -> bool {
         matches!(self, Self::User | Self::Group)
     }
+}
+
+/// Parent-pointer attribute value (`struct xfs_parent_rec`).
+///
+/// The attribute name is the directory entry name and the value records the
+/// inode that owns the entry plus its generation, so a stale record can be
+/// detected after inode reuse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParentRec {
+    /// Parent inode number.
+    pub parent_ino: u64,
+    /// Generation of the parent inode.
+    pub parent_gen: u32,
+}
+
+impl ParentRec {
+    pub const SIZE: usize = 12;
+
+    pub fn parse(value: &[u8]) -> FsResult<Self> {
+        if value.len() != Self::SIZE {
+            return Err(FsError::Corrupted);
+        }
+        Ok(Self {
+            parent_ino: u64::from_be_bytes([
+                value[0], value[1], value[2], value[3], value[4], value[5], value[6], value[7],
+            ]),
+            parent_gen: u32::from_be_bytes([value[8], value[9], value[10], value[11]]),
+        })
+    }
+
+    pub fn to_bytes(self) -> [u8; Self::SIZE] {
+        let mut value = [0u8; Self::SIZE];
+        value[0..8].copy_from_slice(&self.parent_ino.to_be_bytes());
+        value[8..12].copy_from_slice(&self.parent_gen.to_be_bytes());
+        value
+    }
+}
+
+/// Hash stored in a parent-pointer attribute leaf entry.
+///
+/// XFS mixes the parent inode into the directory name hash so that hard links
+/// with the same name in different directories get distinct hashes
+/// (`xfs_parent_hashval`).
+pub fn parent_hash(name: &[u8], parent_ino: u64) -> u32 {
+    (u64::from(crate::directory::dir2_hash(name)) ^ parent_ino) as u32
 }
 
 /// One validated entry from a Linux `posix_acl_xattr` value.
@@ -169,9 +215,15 @@ impl PosixAcl {
                     let tag = u16::try_from(u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]))
                         .map_err(|_| FsError::Corrupted)?;
                     let tag = AclEntryTag::from_raw(tag)?;
-                    let perm = u32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]]);
+                    // struct xfs_acl_entry: __be32 ae_tag, __be32 ae_id,
+                    // __be16 ae_perm, __be16 ae_pad.
+                    let id = u32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]]);
+                    let perm = u16::from_be_bytes([raw[8], raw[9]]);
                     let perm = u8::try_from(perm).map_err(|_| FsError::Corrupted)?;
-                    let id = u32::from_be_bytes([raw[8], raw[9], raw[10], raw[11]]);
+                    let pad = u16::from_be_bytes([raw[10], raw[11]]);
+                    if pad != 0 {
+                        return Err(FsError::Corrupted);
+                    }
                     Ok((tag, perm, id))
                 }),
         )
@@ -522,6 +574,9 @@ pub struct LeafAttr {
     pub value_block: u32,
     /// Value length (inline or remote).
     pub value_len: u32,
+    /// Leaf-entry hash; `None` uses the standard name hash. Parent-pointer
+    /// attributes store [`parent_hash`] here.
+    pub hash: Option<u32>,
 }
 
 /// Parse every entry of one attribute leaf block.
@@ -601,6 +656,9 @@ pub fn parse_leaf_attrs(raw: &[u8], is_v5: bool) -> FsResult<Vec<LeafAttr>> {
                 value: Some(raw[name_end..value_end].to_vec()),
                 value_block: 0,
                 value_len: u32::try_from(value_len).map_err(|_| FsError::FileTooLarge)?,
+                // The hash is an on-disk lookup accelerator; parsed entries
+                // are addressed by name.
+                hash: None,
             });
         } else {
             if name_index + 9 > raw.len() {
@@ -631,6 +689,7 @@ pub fn parse_leaf_attrs(raw: &[u8], is_v5: bool) -> FsResult<Vec<LeafAttr>> {
                 value: None,
                 value_block,
                 value_len,
+                hash: None,
             });
         }
     }
@@ -661,7 +720,13 @@ pub fn serialize_leaf_attrs(
     }
     let mut sorted: Vec<(u32, &LeafAttr)> = attrs
         .iter()
-        .map(|attr| (crate::directory::dir2_hash(&attr.name), attr))
+        .map(|attr| {
+            (
+                attr.hash
+                    .unwrap_or_else(|| crate::directory::dir2_hash(&attr.name)),
+                attr,
+            )
+        })
         .collect();
     sorted.sort_by(|left, right| {
         (left.0, left.1.name.as_slice()).cmp(&(right.0, right.1.name.as_slice()))
@@ -1420,8 +1485,9 @@ mod tests {
         bytes.extend_from_slice(&(entries.len() as u32).to_be_bytes());
         for &(tag, perm, id) in entries {
             bytes.extend_from_slice(&(tag as u32).to_be_bytes());
-            bytes.extend_from_slice(&(perm as u32).to_be_bytes());
             bytes.extend_from_slice(&id.to_be_bytes());
+            bytes.extend_from_slice(&u16::from(perm).to_be_bytes());
+            bytes.extend_from_slice(&0u16.to_be_bytes());
         }
         bytes
     }
@@ -1649,7 +1715,13 @@ mod tests {
         assert!(matches!(PosixAcl::parse(&raw), Err(FsError::Corrupted)));
 
         let mut raw = minimal_acl();
-        raw[8..12].copy_from_slice(&8u32.to_be_bytes());
+        // ae_perm is a 16-bit field after ae_tag and ae_id.
+        raw[12..14].copy_from_slice(&8u16.to_be_bytes());
+        assert!(matches!(PosixAcl::parse(&raw), Err(FsError::Corrupted)));
+
+        // Non-zero ae_pad is rejected too.
+        let mut raw = minimal_acl();
+        raw[14..16].copy_from_slice(&1u16.to_be_bytes());
         assert!(matches!(PosixAcl::parse(&raw), Err(FsError::Corrupted)));
 
         // Count and payload length must agree.
@@ -1930,6 +2002,7 @@ mod tests {
                 value: Some(b"hello".to_vec()),
                 value_block: 0,
                 value_len: 5,
+                hash: None,
             },
             LeafAttr {
                 name: b"user.remote".to_vec(),
@@ -1937,6 +2010,7 @@ mod tests {
                 value: None,
                 value_block: 42,
                 value_len: 9_000,
+                hash: None,
             },
         ];
         for is_v5 in [false, true] {
@@ -1964,7 +2038,67 @@ mod tests {
             value: Some(vec![0; 480]),
             value_block: 0,
             value_len: 480,
+            hash: None,
         }];
         assert!(serialize_leaf_attrs(&oversized, 512, true, 8, 128, [0; 16], 0).is_err());
+    }
+
+    #[test]
+    fn parent_record_round_trips_and_rejects_wrong_lengths() {
+        let record = ParentRec {
+            parent_ino: 0x1234_5678_9ABC,
+            parent_gen: 7,
+        };
+        let raw = record.to_bytes();
+        assert_eq!(raw.len(), ParentRec::SIZE);
+        assert_eq!(ParentRec::parse(&raw).unwrap(), record);
+        assert_eq!(&raw[..8], &0x1234_5678_9ABCu64.to_be_bytes());
+        assert!(matches!(
+            ParentRec::parse(&raw[..11]),
+            Err(FsError::Corrupted)
+        ));
+        assert!(matches!(
+            ParentRec::parse(&[0u8; 13]),
+            Err(FsError::Corrupted)
+        ));
+    }
+
+    #[test]
+    fn parent_hash_mixes_the_parent_inode() {
+        let name = b"entry.txt";
+        let base = u64::from(crate::directory::dir2_hash(name));
+        assert_eq!(u64::from(parent_hash(name, 0)), base);
+        let hashed = u64::from(parent_hash(name, 0x1_0000_0005));
+        assert_eq!(
+            hashed,
+            base ^ 5,
+            "only the low 32 bits of the inode are mixed"
+        );
+        assert_ne!(parent_hash(name, 128), parent_hash(name, 131));
+    }
+
+    #[test]
+    fn leaf_serialization_honours_the_parent_hash() {
+        let name = b"file".to_vec();
+        let attr = LeafAttr {
+            name: name.clone(),
+            flags: XFS_ATTR_LOCAL | XFS_ATTR_PARENT,
+            value: Some(
+                ParentRec {
+                    parent_ino: 128,
+                    parent_gen: 3,
+                }
+                .to_bytes()
+                .to_vec(),
+            ),
+            value_block: 0,
+            value_len: ParentRec::SIZE as u32,
+            hash: Some(parent_hash(&name, 128)),
+        };
+        let raw = serialize_leaf_attrs(&[attr], 512, true, 8, 128, [0x5A; 16], 0).unwrap();
+        // The first leaf entry's hash is the overridden value.
+        let stored = u32::from_be_bytes([raw[80], raw[81], raw[82], raw[83]]);
+        assert_eq!(stored, parent_hash(&name, 128));
+        assert_ne!(stored, crate::directory::dir2_hash(&name));
     }
 }

@@ -32,12 +32,14 @@ impl UnicodeString {
     /// # Safety
     ///
     /// The buffer must remain valid for the lifetime of this structure.
-    pub const unsafe fn from_slice(slice: &[u16]) -> Self {
-        Self {
-            length: (slice.len() * 2) as u16,
-            maximum_length: (slice.len() * 2) as u16,
-            buffer: slice.as_ptr() as *mut u16,
-        }
+    pub fn from_slice(slice: &[u16]) -> Option<Self> {
+        // UNICODE_STRING counts bytes in a u16: longer slices do not fit.
+        let bytes = u16::try_from(slice.len().checked_mul(2)?).ok()?;
+        Some(Self {
+            length: bytes,
+            maximum_length: bytes,
+            buffer: slice.as_ptr().cast_mut(),
+        })
     }
 
     /// Returns the string as a slice of wide characters.
@@ -326,5 +328,17 @@ mod tests {
 
         let invalid = [b't' as u16, b'*' as u16];
         assert!(!is_valid_filename(&invalid));
+    }
+
+    #[test]
+    fn unicode_string_rejects_slices_that_do_not_fit() {
+        let short = [b'a' as u16, b'b' as u16];
+        let value = UnicodeString::from_slice(&short).unwrap();
+        assert_eq!(value.length, 4);
+        assert_eq!(value.maximum_length, 4);
+
+        // 32768 u16 is 65536 bytes, which does not fit a u16 length.
+        let huge = [0u16; 32768];
+        assert!(UnicodeString::from_slice(&huge).is_none());
     }
 }

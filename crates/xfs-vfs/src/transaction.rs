@@ -210,6 +210,7 @@ impl WriteBatch {
                 data: buffer.data.clone(),
                 buffer_type,
                 inode_buffer: buffer.kind == MetadataKind::Inode,
+                cancel: false,
                 dirty_chunks,
             });
         }

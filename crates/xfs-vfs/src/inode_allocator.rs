@@ -1310,7 +1310,9 @@ mod tests {
                 ibt_records: vec![InodeRecord::Full(InodeBtreeRec {
                     start_ino: 64,
                     free_count: 63,
-                    free_bitmap: !(1u64 << 63),
+                    // LSB-first: every inode of the chunk is free except the
+                    // first.
+                    free_bitmap: !1u64,
                 })],
                 fibt: None,
                 fibt_records: Vec::new(),

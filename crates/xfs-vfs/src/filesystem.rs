@@ -48,6 +48,34 @@ use crate::{
 /// 32 KiB record; leave room for item headers and the transaction header.
 const SYNC_LOG_BUDGET_BYTES: usize = 16 * 1024;
 
+/// Result of auditing parent-pointer records against forward dirents.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ParentAudit {
+    /// Directory entries visited.
+    pub entries_checked: u64,
+    /// Parent-pointer records checked.
+    pub records_checked: u64,
+    /// Human-readable inconsistencies.
+    pub problems: Vec<String>,
+}
+
+impl ParentAudit {
+    pub fn is_clean(&self) -> bool {
+        self.problems.is_empty()
+    }
+}
+
+/// One parent-pointer record of an inode and its forward resolution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParentRecord {
+    /// Stored dirent name (raw XFS bytes).
+    pub name: Vec<u8>,
+    /// Parent inode recorded in the value.
+    pub parent_ino: u64,
+    /// Parent generation recorded in the value.
+    pub parent_gen: u32,
+}
+
 struct PersistentAllocators {
     block: Mutex<BlockAllocator>,
     inode: Mutex<InodeAllocator>,
@@ -133,6 +161,20 @@ impl XfsVfs {
     /// [`FsError::NotSupported`] or [`FsError::NotImplemented`] before the
     /// transaction is committed.
     pub fn with_options(device: Arc<dyn BlockDevice>, read_only: bool) -> FsResult<Self> {
+        Self::with_options_and_log(device, None, read_only)
+    }
+
+    /// Create a VFS instance, optionally with a separate external log device.
+    ///
+    /// A superblock with `log_start == 0` describes an external log. A
+    /// writable mount then requires `log_device`; a read-only mount can omit
+    /// it (the log is only probed to warn about pending replay).
+    pub fn with_options_and_log(
+        device: Arc<dyn BlockDevice>,
+        log_device: Option<Arc<dyn BlockDevice>>,
+        read_only: bool,
+    ) -> FsResult<Self> {
+        let log_device = log_device.unwrap_or_else(|| device.clone());
         if !read_only && !device.supports_write() {
             return Err(FsError::ReadOnly);
         }
@@ -204,7 +246,7 @@ impl XfsVfs {
             // only committed to the log stay invisible: the volume shows the
             // pre-crash view. Say so instead of silently presenting stale
             // metadata (Linux calls this `norecovery`).
-            match Journal::new(device.clone(), superblock.clone()) {
+            match Journal::new_with_log(device.clone(), log_device.clone(), superblock.clone()) {
                 Ok(probe) => match probe.log_needs_replay() {
                     Ok(true) => {
                         unclean_unmount = true;
@@ -224,7 +266,8 @@ impl XfsVfs {
             }
             None
         } else {
-            let mut journal = Journal::new(device.clone(), superblock.clone())?;
+            let mut journal =
+                Journal::new_with_log(device.clone(), log_device.clone(), superblock.clone())?;
             journal.recover()?;
             unclean_unmount = journal.was_replayed();
             Some(Mutex::new(journal))
@@ -233,8 +276,8 @@ impl XfsVfs {
         let mut capabilities = FsCapabilities::xfs();
         capabilities.read_only = read_only;
         if !read_only {
-            // Attribute-fork mutations are not implemented by the writer.
-            capabilities.supports_xattr = false;
+            // The writer mutates attribute forks (local, leaf, bmbt, remote
+            // values), so extended attributes stay advertised.
             tracing::warn!(
                 "writable image mounts are experimental: unsupported metadata fails closed, so \
                  keep a backup of the image and validate it with xfs_repair"
@@ -881,6 +924,150 @@ impl XfsVfs {
         }
     }
 
+    /// Generation of an inode, used to validate parent-pointer records.
+    pub fn inode_generation(&self, ino: u64) -> FsResult<u32> {
+        let lock = self.inode_lock(ino)?;
+        let _guard = lock.read();
+        Ok(self.read_inode_internal(ino)?.core.gen)
+    }
+
+    /// Parent-pointer records stored on an inode.
+    ///
+    /// Names are raw XFS bytes: they are the dirent names, not the Windows
+    /// presentation encoding.
+    pub fn parent_records(&self, ino: u64) -> FsResult<Vec<ParentRecord>> {
+        let mut records = Vec::new();
+        for presented in self.list_xattr(ino)? {
+            let Some(name) = presented.strip_prefix("parent.") else {
+                continue;
+            };
+            let value = self.get_xattr(ino, &presented)?;
+            let record = xfs_rs::attr::ParentRec::parse(&value)?;
+            records.push(ParentRecord {
+                name: name.as_bytes().to_vec(),
+                parent_ino: record.parent_ino,
+                parent_gen: record.parent_gen,
+            });
+        }
+        Ok(records)
+    }
+
+    /// Cross-check parent-pointer records against forward directory entries
+    /// over the whole tree, in both directions.
+    ///
+    /// Every dirent must have a matching record on the child, and every record
+    /// must resolve back to its inode through the parent directory (with a
+    /// matching parent generation).
+    pub fn audit_parent_pointers(&self) -> FsResult<ParentAudit> {
+        use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+        let mut audit = ParentAudit::default();
+        let root = self.root_inode();
+        let mut queue = VecDeque::from([root]);
+        let mut visited_dirs = BTreeSet::from([root]);
+        let mut records: BTreeMap<u64, Vec<ParentRecord>> = BTreeMap::new();
+
+        while let Some(dir) = queue.pop_front() {
+            let entries = match self.readdir(dir) {
+                Ok(entries) => entries,
+                Err(error) => {
+                    audit
+                        .problems
+                        .push(format!("inode {dir}: readdir failed: {error:?}"));
+                    continue;
+                }
+            };
+            for entry in entries {
+                if entry.name == "." || entry.name == ".." {
+                    continue;
+                }
+                audit.entries_checked += 1;
+                let raw_name = match crate::name_mangling::unmangle(&entry.name) {
+                    Ok(name) => name,
+                    Err(error) => {
+                        audit.problems.push(format!(
+                            "dirent '{}' in inode {dir}: name cannot be decoded: {error:?}",
+                            entry.name
+                        ));
+                        continue;
+                    }
+                };
+                let child_records = match records.get(&entry.ino) {
+                    Some(records) => records.clone(),
+                    None => match self.parent_records(entry.ino) {
+                        Ok(loaded) => {
+                            records.insert(entry.ino, loaded.clone());
+                            loaded
+                        }
+                        Err(error) => {
+                            audit.problems.push(format!(
+                                "inode {}: cannot read parent records: {error:?}",
+                                entry.ino
+                            ));
+                            records.insert(entry.ino, Vec::new());
+                            Vec::new()
+                        }
+                    },
+                };
+                if !child_records
+                    .iter()
+                    .any(|record| record.name == raw_name && record.parent_ino == dir)
+                {
+                    audit.problems.push(format!(
+                        "dirent '{}' in inode {dir} has no parent record on inode {}",
+                        entry.name, entry.ino
+                    ));
+                }
+                if let Ok(info) = self.stat(entry.ino) {
+                    if info.file_type == fs_abstraction::VfsFileType::Directory
+                        && visited_dirs.insert(entry.ino)
+                    {
+                        queue.push_back(entry.ino);
+                    }
+                }
+            }
+        }
+
+        for (ino, inode_records) in &records {
+            for record in inode_records {
+                audit.records_checked += 1;
+                let presentation = match crate::name_mangling::mangle_bytes(&record.name) {
+                    Ok(name) => name,
+                    Err(_) => {
+                        audit
+                            .problems
+                            .push(format!("inode {ino}: parent record name is not encodable"));
+                        continue;
+                    }
+                };
+                match self.lookup(record.parent_ino, &presentation) {
+                    Ok(info) if info.ino == *ino => {
+                        match self.inode_generation(record.parent_ino) {
+                            Ok(actual) if actual == record.parent_gen => {}
+                            Ok(actual) => audit.problems.push(format!(
+                                "inode {ino}: parent record '{}' has generation {} but parent {} \
+                                 has {actual}",
+                                presentation, record.parent_gen, record.parent_ino
+                            )),
+                            Err(error) => audit.problems.push(format!(
+                                "inode {ino}: cannot read the parent generation: {error:?}"
+                            )),
+                        }
+                    }
+                    Ok(info) => audit.problems.push(format!(
+                        "inode {ino}: parent record '{}' resolves to inode {} instead",
+                        presentation, info.ino
+                    )),
+                    Err(error) => audit.problems.push(format!(
+                        "inode {ino}: parent record '{}' does not resolve: {error:?}",
+                        presentation
+                    )),
+                }
+            }
+        }
+        Ok(audit)
+    }
+
     fn inode_file_info(&self, ino: u64) -> FsResult<VfsFileInfo> {
         let lock = self.inode_lock(ino)?;
         let _guard = lock.read();
@@ -938,7 +1125,12 @@ impl XfsVfs {
         }
         let count = usize::try_from(inode.core.attr_extent_count())
             .map_err(|_| FsError::ArithmeticOverflow)?;
-        if count == 0 || count > fork.len() / Extent::SIZE {
+        if count == 0 {
+            // An empty extent fork is valid (Linux leaves the fork allocated
+            // after the last attribute is removed); there is nothing to read.
+            return Ok(Vec::new());
+        }
+        if count > fork.len() / Extent::SIZE {
             return Err(FsError::Corrupted);
         }
         let mut extents = Vec::with_capacity(count);
@@ -1671,6 +1863,36 @@ impl VfsFileSystem for XfsVfs {
         })
     }
 
+    fn set_acl(&self, ino: u64, mode: u32, acl: Option<&[u8]>) -> FsResult<()> {
+        self.mutate_with_writer(&[ino], |writer| writer.set_acl(ino, mode, acl))
+    }
+
+    fn create_file_with_acl(
+        &self,
+        parent_ino: u64,
+        name: &str,
+        mode: u32,
+        acl: Option<&[u8]>,
+    ) -> FsResult<fs_abstraction::VfsFileInfo> {
+        let name = unmangle(name)?;
+        self.mutate_with_writer(&[parent_ino], |writer| {
+            writer.create_file_with_acl(parent_ino, &name, mode, acl)
+        })
+    }
+
+    fn create_directory_with_acl(
+        &self,
+        parent_ino: u64,
+        name: &str,
+        mode: u32,
+        acl: Option<&[u8]>,
+    ) -> FsResult<fs_abstraction::VfsFileInfo> {
+        let name = unmangle(name)?;
+        self.mutate_with_writer(&[parent_ino], |writer| {
+            writer.create_directory_with_acl(parent_ino, &name, mode, acl)
+        })
+    }
+
     fn create_directory(
         &self,
         parent_ino: u64,
@@ -1706,6 +1928,30 @@ impl VfsFileSystem for XfsVfs {
             writer.link_inode(target_ino, parent_ino, &name)
         })
         .and_then(|_| self.inode_file_info(target_ino))
+    }
+
+    fn reflink(
+        &self,
+        source_ino: u64,
+        parent_ino: u64,
+        name: &str,
+    ) -> FsResult<fs_abstraction::VfsFileInfo> {
+        let source = self.inode_file_info(source_ino)?;
+        if source.file_type != fs_abstraction::VfsFileType::RegularFile {
+            return Err(FsError::InvalidArgument);
+        }
+        let created = self.create_file(parent_ino, name, source.mode & 0o7777)?;
+        let shared = self.mutate_with_writer(&[source_ino, created.ino], |writer| {
+            writer.share_inode_data(source_ino, created.ino)
+        });
+        match shared {
+            Ok(()) => self.inode_file_info(created.ino),
+            Err(error) => {
+                // Do not leave an empty file behind when sharing failed.
+                let _ = self.unlink(parent_ino, name, created.ino);
+                Err(error)
+            }
+        }
     }
 
     fn set_size(&self, ino: u64, size: u64) -> FsResult<()> {
@@ -2058,10 +2304,28 @@ mod tests {
             XFS_SB_FEAT_RO_COMPAT_RMAPBT,
         };
 
-        for feature in [XFS_SB_FEAT_INCOMPAT_BIGTIME, XFS_SB_FEAT_INCOMPAT_NREXT64] {
+        for feature in [
+            XFS_SB_FEAT_INCOMPAT_BIGTIME,
+            XFS_SB_FEAT_INCOMPAT_NREXT64,
+            XFS_SB_FEAT_INCOMPAT_PARENT,
+        ] {
             let device = Arc::new(InMemoryDevice::new(image_with_v5_sb(feature, 0)));
             assert!(XfsVfs::read_only(device).is_ok());
         }
+        // A parent-pointer image is writable: the namespace operations
+        // maintain the records (see the parent-pointers integration test).
+        let raw = image_with_v5_sb(XFS_SB_FEAT_INCOMPAT_PARENT, 0);
+        let superblock = xfs_rs::Superblock::parse(&raw).unwrap();
+        assert!(superblock.validate_feature_support(false).is_ok());
+        // Reverse mappings are maintained by the allocator and can be
+        // formatted with `format --rmapbt`.
+        let raw = image_with_v5_sb(0, XFS_SB_FEAT_RO_COMPAT_RMAPBT);
+        let superblock = xfs_rs::Superblock::parse(&raw).unwrap();
+        assert!(superblock.validate_feature_support(false).is_ok());
+        // 64-bit extent counters are read and written by the inode codec.
+        let raw = image_with_v5_sb(XFS_SB_FEAT_INCOMPAT_NREXT64, 0);
+        let superblock = xfs_rs::Superblock::parse(&raw).unwrap();
+        assert!(superblock.validate_feature_support(false).is_ok());
         for feature in [
             XFS_SB_FEAT_RO_COMPAT_INOBTCNT,
             XFS_SB_FEAT_RO_COMPAT_REFLINK,
@@ -2072,12 +2336,9 @@ mod tests {
         }
 
         for (incompat, ro_compat) in [
-            (XFS_SB_FEAT_INCOMPAT_NREXT64, 0),
             (XFS_SB_FEAT_INCOMPAT_METADIR, 0),
             (XFS_SB_FEAT_INCOMPAT_EXCHANGE, 0),
-            (XFS_SB_FEAT_INCOMPAT_PARENT, 0),
             (0, XFS_SB_FEAT_RO_COMPAT_REFLINK),
-            (0, XFS_SB_FEAT_RO_COMPAT_RMAPBT),
             (0, XFS_SB_FEAT_RO_COMPAT_INOBTCNT),
         ] {
             let device = Arc::new(InMemoryDevice::new(image_with_v5_sb(incompat, ro_compat)));
@@ -2090,7 +2351,6 @@ mod tests {
         for (incompat, ro_compat) in [
             (XFS_SB_FEAT_INCOMPAT_METADIR, 0),
             (XFS_SB_FEAT_INCOMPAT_EXCHANGE, 0),
-            (XFS_SB_FEAT_INCOMPAT_PARENT, 0),
         ] {
             let device = Arc::new(InMemoryDevice::new(image_with_v5_sb(incompat, ro_compat)));
             assert!(matches!(

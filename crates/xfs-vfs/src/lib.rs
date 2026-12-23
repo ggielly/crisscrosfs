@@ -48,6 +48,7 @@ mod cache;
 mod directory;
 mod error;
 mod filesystem;
+pub mod format;
 mod inode;
 mod inode_allocator;
 mod inode_write;
@@ -63,7 +64,7 @@ mod xattr;
 // implementation is writer.rs; read_only constructors never expose it.
 
 pub use error::XfsVfsError;
-pub use filesystem::XfsVfs;
+pub use filesystem::{ParentAudit, ParentRecord, XfsVfs};
 // Re-export VFS types for convenience
 pub use fs_abstraction::{
     BlockDevice,
@@ -77,6 +78,7 @@ pub use fs_abstraction::{
     VfsTimestamp,
     VfsVolumeInfo,
 };
+pub use journal::{dump_internal_log, JournalDump, JournalItem, JournalRecord};
 
 /// XFS filesystem magic number
 pub const XFS_MAGIC: &[u8; 4] = b"XFSB";

@@ -9,15 +9,28 @@
 // Win32 common-control structures are populated field-by-field before FFI calls.
 #![allow(clippy::field_reassign_with_default)]
 
+mod autostart;
 mod dialogs;
 mod icon;
+mod settings;
 
 use std::{ffi::c_void, mem::size_of, thread};
 
 use windows::{
     core::{w, PCWSTR, PWSTR},
     Win32::{
-        Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM},
+        Foundation::{
+            GetLastError,
+            COLORREF,
+            ERROR_ALREADY_EXISTS,
+            HANDLE,
+            HINSTANCE,
+            HWND,
+            LPARAM,
+            LRESULT,
+            POINT,
+            WPARAM,
+        },
         Graphics::Gdi::{
             CreateFontW,
             CreateSolidBrush,
@@ -33,10 +46,12 @@ use windows::{
             LibraryLoader::GetModuleHandleW,
             SystemInformation::GetLocalTime,
             SystemServices::SS_ICON,
+            Threading::CreateMutexW,
         },
         UI::{
             Controls::{
                 InitCommonControlsEx,
+                BST_CHECKED,
                 EM_SCROLLCARET,
                 EM_SETSEL,
                 ICC_LISTVIEW_CLASSES,
@@ -53,6 +68,7 @@ use windows::{
                 LVM_INSERTITEMW,
                 LVM_SETEXTENDEDLISTVIEWSTYLE,
                 LVM_SETITEMTEXTW,
+                LVN_ITEMCHANGED,
                 LVS_EX_FULLROWSELECT,
                 LVS_REPORT,
                 LVS_SINGLESEL,
@@ -86,6 +102,7 @@ use windows::{
                 DestroyMenu,
                 DestroyWindow,
                 DispatchMessageW,
+                FindWindowW,
                 GetClientRect,
                 GetCursorPos,
                 GetMessageW,
@@ -103,9 +120,11 @@ use windows::{
                 ShowWindow,
                 TrackPopupMenu,
                 TranslateMessage,
+                BM_SETCHECK,
                 BS_AUTOCHECKBOX,
                 CBS_DROPDOWNLIST,
                 CB_ADDSTRING,
+                CB_FINDSTRINGEXACT,
                 CB_GETCURSEL,
                 CB_GETLBTEXT,
                 CB_RESETCONTENT,
@@ -182,6 +201,10 @@ const IDC_BROWSE: i32 = 1010;
 const IDC_STATUS: i32 = 1011;
 const IDC_WARN: i32 = 1012;
 const IDC_LOGS: i32 = 1013;
+const IDC_CI: i32 = 1014;
+const IDC_DETAILS: i32 = 1015;
+const IDC_AUTOSTART: i32 = 1016;
+const IDC_SAVE_LOGS: i32 = 1017;
 const IDC_LOG_EDIT: i32 = 2001;
 
 /// Number of log lines kept in memory (and shown by the log window).
@@ -190,6 +213,7 @@ const MAX_LOG_ENTRIES: usize = 500;
 const IDM_SHOW: usize = 4001;
 const IDM_UNMOUNT_ALL: usize = 4002;
 const IDM_EXIT: usize = 4003;
+const IDM_SETTINGS: usize = 4004;
 
 /// Launch the GUI.  Blocks until the last window is destroyed.
 pub fn run(debug: bool) -> Result<()> {
@@ -217,6 +241,24 @@ unsafe fn run_inner(debug: bool) -> windows::core::Result<()> {
         dwICC: ICC_LISTVIEW_CLASSES,
     };
     let _ = InitCommonControlsEx(&init);
+
+    // One GUI per session: two instances would show two tray icons and could
+    // mount the same image twice. A second launch just reveals the first.
+    let _instance = match CreateMutexW(None, true, w!("Local\\CrissCrossFS-GUI")) {
+        Ok(mutex) => {
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                if let Ok(existing) = FindWindowW(w!("XfsMountMainWindow"), PCWSTR::null()) {
+                    if !existing.0.is_null() {
+                        let _ = ShowWindow(existing, SW_SHOW);
+                        let _ = SetForegroundWindow(existing);
+                    }
+                }
+                return Ok(());
+            }
+            mutex
+        }
+        Err(_) => HANDLE::default(),
+    };
 
     // Own the scaling ourselves: the layout below multiplies every metric by
     // the window DPI instead of relying on bitmap stretching.
@@ -277,7 +319,11 @@ unsafe fn run_inner(debug: bool) -> windows::core::Result<()> {
         None,
     )?;
 
-    let app = Box::new(App::new(hwnd, hinstance, icon, bg_brush, debug));
+    let settings = match settings::Settings::config_path() {
+        Some(path) => settings::Settings::load_from(&path),
+        None => settings::Settings::default(),
+    };
+    let app = Box::new(App::new(hwnd, hinstance, icon, bg_brush, debug, settings));
     let app_ptr = Box::into_raw(app);
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, app_ptr as isize);
 
@@ -286,6 +332,7 @@ unsafe fn run_inner(debug: bool) -> windows::core::Result<()> {
     app.install_tray();
     app.log_entry(LogLevel::Info, "CrissCrossFS GUI started.");
     app.layout();
+    app.restore_recent_images();
     app.start_scan();
 
     let _ = ShowWindow(hwnd, SW_SHOW);
@@ -338,6 +385,8 @@ struct Entry {
     detail: String,
     label: String,
     size: u64,
+    /// Multi-line summary shown in the details pane.
+    details: String,
 }
 
 /// Severity of a line in the GUI activity log.
@@ -378,12 +427,16 @@ struct App {
     label: HWND,
     combo: HWND,
     rw_check: HWND,
+    ci_check: HWND,
+    details: HWND,
+    autostart_check: HWND,
     btn_mount: HWND,
     btn_unmount: HWND,
     btn_open: HWND,
     btn_rescan: HWND,
     btn_browse: HWND,
     btn_logs: HWND,
+    btn_save_logs: HWND,
     status: HWND,
     warn_icon: HWND,
 
@@ -391,7 +444,10 @@ struct App {
     mounts: Vec<ActiveMount>,
     scanning: bool,
     tray_added: bool,
-    read_write: bool,
+    /// Persistent user preferences (mount mode, lookup options, images).
+    settings: settings::Settings,
+    /// Whether the Run-key autostart entry is currently present.
+    autostart: bool,
     exiting: bool,
 
     /// Message behind the warning icon, if the last action needs attention.
@@ -403,7 +459,14 @@ struct App {
 }
 
 impl App {
-    fn new(hwnd: HWND, hinstance: HINSTANCE, icon: HICON, bg_brush: HBRUSH, debug: bool) -> Self {
+    fn new(
+        hwnd: HWND,
+        hinstance: HINSTANCE,
+        icon: HICON,
+        bg_brush: HBRUSH,
+        debug: bool,
+        settings: settings::Settings,
+    ) -> Self {
         Self {
             hwnd,
             hinstance,
@@ -416,19 +479,24 @@ impl App {
             label: HWND::default(),
             combo: HWND::default(),
             rw_check: HWND::default(),
+            ci_check: HWND::default(),
+            details: HWND::default(),
+            autostart_check: HWND::default(),
             btn_mount: HWND::default(),
             btn_unmount: HWND::default(),
             btn_open: HWND::default(),
             btn_rescan: HWND::default(),
             btn_browse: HWND::default(),
             btn_logs: HWND::default(),
+            btn_save_logs: HWND::default(),
             status: HWND::default(),
             warn_icon: HWND::default(),
             entries: Vec::new(),
             mounts: Vec::new(),
             scanning: false,
             tray_added: false,
-            read_write: false,
+            settings,
+            autostart: autostart::is_enabled(),
             exiting: false,
             warning: None,
             log: Vec::new(),
@@ -447,8 +515,8 @@ impl App {
         self.hint = self.make_child(
             w!("STATIC"),
             w!(
-                "Detected XFS volumes. Pick a free drive letter, then Mount. Closing this window \
-                 keeps CrissCrossFS in the notification area."
+                "Detected XFS volumes. Select one to see its details, pick a free drive letter, \
+                 then Mount. Closing this window keeps CrissCrossFS in the notification area."
             ),
             base(0),
             IDC_HINT,
@@ -503,6 +571,38 @@ impl App {
             base(BS_AUTOCHECKBOX as u32) | WS_TABSTOP,
             IDC_RW,
         )?;
+        self.ci_check = self.make_child(
+            w!("BUTTON"),
+            w!("Case-insensitive lookup"),
+            base(BS_AUTOCHECKBOX as u32) | WS_TABSTOP,
+            IDC_CI,
+        )?;
+        self.details = self.make_child(
+            w!("EDIT"),
+            w!("Select a volume to see its details."),
+            base(ES_MULTILINE as u32 | ES_READONLY as u32) | WS_BORDER,
+            IDC_DETAILS,
+        )?;
+        self.autostart_check = self.make_child(
+            w!("BUTTON"),
+            w!("Start with Windows"),
+            base(BS_AUTOCHECKBOX as u32) | WS_TABSTOP,
+            IDC_AUTOSTART,
+        )?;
+        for (control, checked) in [
+            (self.rw_check, self.settings.read_write),
+            (self.ci_check, self.settings.case_insensitive),
+            (self.autostart_check, self.autostart),
+        ] {
+            if checked {
+                SendMessageW(
+                    control,
+                    BM_SETCHECK,
+                    WPARAM(BST_CHECKED.0 as usize),
+                    LPARAM(0),
+                );
+            }
+        }
 
         self.btn_mount = self.make_button(w!("Mount"), IDC_MOUNT)?;
         self.btn_unmount = self.make_button(w!("Unmount"), IDC_UNMOUNT)?;
@@ -510,6 +610,7 @@ impl App {
         self.btn_rescan = self.make_button(w!("Rescan"), IDC_RESCAN)?;
         self.btn_browse = self.make_button(w!("Mount image..."), IDC_BROWSE)?;
         self.btn_logs = self.make_button(w!("Logs"), IDC_LOGS)?;
+        self.btn_save_logs = self.make_button(w!("Save logs..."), IDC_SAVE_LOGS)?;
 
         self.warn_icon =
             self.make_child(w!("STATIC"), PCWSTR::null(), base(SS_ICON.0), IDC_WARN)?;
@@ -564,7 +665,7 @@ impl App {
         let scale = |value: i32| value * dpi / 96;
 
         let width = rect.right.max(scale(420));
-        let height = rect.bottom.max(scale(320));
+        let height = rect.bottom.max(scale(360));
 
         let margin = scale(12);
         let content = width - margin * 2;
@@ -575,7 +676,14 @@ impl App {
             margin,
             scale(44),
             content,
-            height - scale(44) - scale(156),
+            height - scale(44) - scale(156) - scale(96),
+        );
+        move_to(
+            self.details,
+            margin,
+            height - scale(156) - scale(88),
+            content,
+            scale(80),
         );
 
         let row_y = height - scale(144);
@@ -586,6 +694,20 @@ impl App {
             margin + scale(104),
             row_y + scale(22),
             scale(210),
+            scale(22),
+        );
+        move_to(
+            self.ci_check,
+            margin + scale(320),
+            row_y + scale(22),
+            scale(200),
+            scale(22),
+        );
+        move_to(
+            self.autostart_check,
+            margin + scale(530),
+            row_y + scale(22),
+            scale(200),
             scale(22),
         );
 
@@ -624,6 +746,13 @@ impl App {
             margin + scale(610),
             button_y,
             scale(80),
+            scale(30),
+        );
+        move_to(
+            self.btn_save_logs,
+            margin + scale(698),
+            button_y,
+            scale(96),
             scale(30),
         );
 
@@ -803,20 +932,35 @@ impl App {
         if self.log_edit.0.is_null() {
             return;
         }
-        let mut text = String::new();
-        for entry in &self.log {
-            text.push_str(&entry.time);
-            text.push(' ');
-            text.push_str(entry.level.label());
-            text.push(' ');
-            text.push_str(&entry.message);
-            text.push_str("\r\n");
-        }
-        let wide_text = wide(&text);
+        let wide_text = wide(&format_log(&self.log));
         let _ = SetWindowTextW(self.log_edit, PCWSTR(wide_text.as_ptr()));
         let end = wide_text.len().saturating_sub(1);
         SendMessageW(self.log_edit, EM_SETSEL, WPARAM(end), LPARAM(end as isize));
         SendMessageW(self.log_edit, EM_SCROLLCARET, WPARAM(0), LPARAM(0));
+    }
+
+    /// Export the in-memory activity log through the common Save dialog.
+    unsafe fn save_logs(&mut self) {
+        let Some(path) = dialogs::save_log_file(self.hwnd, "crisscrossfs.log") else {
+            return;
+        };
+        let text = format_log(&self.log);
+        match std::fs::write(&path, text) {
+            Ok(()) => {
+                self.log_entry(
+                    LogLevel::Info,
+                    format!("Activity log saved to {}.", path.display()),
+                );
+                self.set_status("Activity log saved.");
+            }
+            Err(error) => {
+                self.log_entry(
+                    LogLevel::Error,
+                    format!("Could not save the activity log: {error}"),
+                );
+                self.set_status("Could not save the activity log.");
+            }
+        }
     }
 
     unsafe fn show_logs(&mut self) {
@@ -879,7 +1023,21 @@ impl App {
                 LPARAM(text.as_mut_ptr() as isize),
             );
         }
-        SendMessageW(self.combo, CB_SETCURSEL, WPARAM(0), LPARAM(0));
+        // Restore the last successful mount point when it is still free.
+        let mut text = wide(&self.settings.last_drive);
+        let selected = SendMessageW(
+            self.combo,
+            CB_FINDSTRINGEXACT,
+            WPARAM(usize::MAX),
+            LPARAM(text.as_mut_ptr() as isize),
+        )
+        .0;
+        SendMessageW(
+            self.combo,
+            CB_SETCURSEL,
+            WPARAM(if selected <= 0 { 0 } else { selected as usize }),
+            LPARAM(0),
+        );
     }
 
     unsafe fn populate_list(&self) {
@@ -899,7 +1057,7 @@ impl App {
             let columns = [
                 entry.detail.clone(),
                 entry.label.clone(),
-                human_size(entry.size),
+                crate::volume_info::format_size(entry.size),
                 status,
             ];
             for (sub, text) in columns.iter().enumerate() {
@@ -922,6 +1080,20 @@ impl App {
                 );
             }
         }
+        self.update_details();
+    }
+
+    /// Show the selected row's summary in the details pane.
+    unsafe fn update_details(&self) {
+        let text = self
+            .selected_index()
+            .and_then(|index| self.entries.get(index))
+            .map_or("Select a volume to see its details.", |entry| {
+                entry.details.as_str()
+            });
+        // EDIT controls only break lines on CRLF.
+        let wide_text = wide(&text.replace('\n', "\r\n"));
+        let _ = SetWindowTextW(self.details, PCWSTR(wide_text.as_ptr()));
     }
 
     // ------------------------------------------------------------------ scan
@@ -974,6 +1146,11 @@ impl App {
                     detail,
                     label: info.label.clone(),
                     size: info.size,
+                    details: format!(
+                        "Block {} · UUID: {}\nWritable mount: physical volumes are read-only.",
+                        crate::volume_info::format_size(u64::from(info.block_size)),
+                        info.uuid,
+                    ),
                 });
             }
         }
@@ -1006,6 +1183,16 @@ impl App {
         let Some(entry) = self.entries.get(index).cloned() else {
             return;
         };
+        // One mount per source: a second mount of the same image would give
+        // two writers (or two views) of the same filesystem.
+        if self
+            .mounts
+            .iter()
+            .any(|mount| mount.key == source_key(&entry.source))
+        {
+            self.set_status("That volume is already mounted; unmount it first.");
+            return;
+        }
         let Some(drive) = self.selected_drive() else {
             self.set_status("No free drive letter is available.");
             return;
@@ -1015,7 +1202,7 @@ impl App {
     }
 
     unsafe fn mount_entry(&mut self, entry: &Entry, drive: &str) {
-        let read_only = !self.read_write;
+        let read_only = !self.settings.read_write;
         if !read_only && !matches!(entry.source, MountSource::ImageFile(_)) {
             self.set_status("Read-write mounting is only supported for image files.");
             return;
@@ -1037,15 +1224,27 @@ impl App {
                 mount_point: drive.to_string(),
                 read_only,
                 debug: self.debug,
+                case_insensitive_lookup: self.settings.case_insensitive,
+                dispatcher_threads: self.settings.dispatcher_threads,
+                io_workers: self.settings.io_workers,
                 ..Default::default()
             };
             options.validate()?;
             let device = open_source(&options.source, options.read_only)?;
             let fs = factory::detect_and_create(device, options.read_only)?;
+            fs.set_case_insensitive_lookup(options.case_insensitive_lookup);
             // Read the recovery state before the filesystem is handed to the
             // mount thread.
             let unclean = fs.unclean_unmount();
-            let handle = winfsp_mount::start_mount(&options.mount_point, fs, options.debug)?;
+            let handle = winfsp_mount::start_mount_with_config(
+                &options.mount_point,
+                fs,
+                options.debug,
+                winfsp_mount::DispatcherConfig {
+                    thread_count: options.dispatcher_threads,
+                    io_workers: options.io_workers,
+                },
+            )?;
             Ok((handle, unclean))
         })();
 
@@ -1057,6 +1256,8 @@ impl App {
                     handle: Some(handle),
                     unclean,
                 });
+                self.settings.last_drive = drive.to_string();
+                self.persist_settings();
                 self.refresh_drives();
                 self.populate_list();
 
@@ -1117,15 +1318,17 @@ impl App {
     }
 
     unsafe fn unmount_selected(&mut self) {
-        if let Some(index) = self.selected_index() {
-            if let Some(entry) = self.entries.get(index) {
-                let key = source_key(&entry.source);
-                if self.unmount_key(&key) {
-                    return;
-                }
-            }
+        let Some(index) = self.selected_index() else {
+            self.set_status("Select a mounted volume first.");
+            return;
+        };
+        let Some(entry) = self.entries.get(index) else {
+            return;
+        };
+        let key = source_key(&entry.source);
+        if !self.unmount_key(&key) {
+            self.set_status("That volume is not mounted.");
         }
-        self.unmount_all();
     }
 
     unsafe fn unmount_key(&mut self, key: &str) -> bool {
@@ -1212,27 +1415,87 @@ impl App {
         let Some(path) = dialogs::pick_xfs_image(self.hwnd) else {
             return;
         };
-        let detail = path.display().to_string();
-        let source = MountSource::ImageFile(path);
-        if !self
+        let entry = Self::image_entry(&path);
+        let detail = entry.detail.clone();
+        if let Some(existing) = self
             .entries
-            .iter()
-            .any(|entry| entry.source_key_eq(&source))
+            .iter_mut()
+            .find(|existing| source_key(&existing.source) == source_key(&entry.source))
         {
-            self.entries.push(Entry {
-                source,
-                detail: detail.clone(),
-                label: String::new(),
-                size: std::fs::metadata(&detail)
-                    .map(|meta| meta.len())
-                    .unwrap_or(0),
-            });
+            *existing = entry;
+        } else {
+            self.entries.push(entry);
         }
+        self.settings.remember_image(&path);
+        self.persist_settings();
         self.populate_list();
         self.log_entry(LogLevel::Info, format!("Selected image {detail}."));
         self.set_status(&format!(
             "Selected image {detail}. Choose a drive and click Mount."
         ));
+    }
+
+    /// Build a list row for an image file, summarizing its XFS superblock.
+    fn image_entry(path: &std::path::Path) -> Entry {
+        let source = MountSource::ImageFile(path.to_path_buf());
+        let detail = path.display().to_string();
+        let file_size = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+        match crate::volume_info::VolumeSummary::from_image(path) {
+            Ok(summary) => Entry {
+                source,
+                detail,
+                label: summary.label.clone().unwrap_or_default(),
+                size: summary.total_bytes,
+                details: summary.describe(),
+            },
+            Err(error) => Entry {
+                source,
+                detail,
+                label: String::new(),
+                size: file_size,
+                details: format!("Could not read an XFS superblock: {error:?}"),
+            },
+        }
+    }
+
+    /// Re-add images from earlier runs so the user does not have to browse
+    /// for them again. Entries whose file disappeared are pruned.
+    unsafe fn restore_recent_images(&mut self) {
+        let images = self.settings.recent_images.clone();
+        let mut kept = Vec::with_capacity(images.len());
+        for image in images {
+            let path = std::path::PathBuf::from(&image);
+            if !path.is_file() {
+                continue;
+            }
+            kept.push(image);
+            let entry = Self::image_entry(&path);
+            if !self
+                .entries
+                .iter()
+                .any(|existing| source_key(&existing.source) == source_key(&entry.source))
+            {
+                self.entries.push(entry);
+            }
+        }
+        if kept.len() != self.settings.recent_images.len() {
+            self.settings.recent_images = kept;
+            self.persist_settings();
+        }
+        self.populate_list();
+    }
+
+    /// Write the current settings, logging (not failing) on error.
+    fn persist_settings(&mut self) {
+        let Some(path) = settings::Settings::config_path() else {
+            return;
+        };
+        if let Err(error) = self.settings.save_to(&path) {
+            self.log_entry(
+                LogLevel::Warn,
+                format!("Could not save settings to {}: {error}", path.display()),
+            );
+        }
     }
 
     // ------------------------------------------------------------------ tray
@@ -1275,6 +1538,7 @@ impl App {
         };
         let _ = AppendMenuW(menu, MF_STRING, IDM_SHOW, w!("Show CrissCrossFS"));
         let _ = AppendMenuW(menu, MF_STRING, IDM_UNMOUNT_ALL, w!("Unmount all"));
+        let _ = AppendMenuW(menu, MF_STRING, IDM_SETTINGS, w!("Open settings folder"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, IDM_EXIT, w!("Exit"));
 
@@ -1337,12 +1601,18 @@ impl App {
                     self.show_logs();
                 }
             }
+            _ if id == IDC_SAVE_LOGS as usize => {
+                if code == 0 {
+                    self.save_logs();
+                }
+            }
             _ if id == IDC_RW as usize => {
                 if code == 0 {
-                    self.read_write = !self.read_write;
+                    self.settings.read_write = !self.settings.read_write;
+                    self.persist_settings();
                     self.log_entry(
                         LogLevel::Info,
-                        if self.read_write {
+                        if self.settings.read_write {
                             "Read-write mode enabled for image files (experimental)."
                         } else {
                             "Read-write mode disabled."
@@ -1350,7 +1620,64 @@ impl App {
                     );
                 }
             }
+            _ if id == IDC_CI as usize => {
+                if code == 0 {
+                    self.settings.case_insensitive = !self.settings.case_insensitive;
+                    self.persist_settings();
+                    self.log_entry(
+                        LogLevel::Info,
+                        if self.settings.case_insensitive {
+                            "Case-insensitive lookup enabled."
+                        } else {
+                            "Case-insensitive lookup disabled."
+                        },
+                    );
+                }
+            }
+            _ if id == IDC_AUTOSTART as usize => {
+                if code == 0 {
+                    let enabled = !self.autostart;
+                    if autostart::set_enabled(enabled) {
+                        self.autostart = enabled;
+                        self.log_entry(
+                            LogLevel::Info,
+                            if enabled {
+                                "CrissCrossFS will start with Windows."
+                            } else {
+                                "CrissCrossFS will no longer start with Windows."
+                            },
+                        );
+                    } else {
+                        // The checkbox already toggled itself: restore it.
+                        SendMessageW(
+                            self.autostart_check,
+                            BM_SETCHECK,
+                            WPARAM(usize::from(self.autostart)),
+                            LPARAM(0),
+                        );
+                        self.warn_user(
+                            "Could not update the Windows autostart entry (HKCU Run key).",
+                        );
+                    }
+                }
+            }
             IDM_SHOW => self.show_window(),
+            IDM_SETTINGS => {
+                if let Some(path) = settings::Settings::config_path() {
+                    if let Some(folder) = path.parent() {
+                        let _ = std::fs::create_dir_all(folder);
+                        let folder = wide(&folder.display().to_string());
+                        ShellExecuteW(
+                            HWND(std::ptr::null_mut()),
+                            w!("open"),
+                            PCWSTR(folder.as_ptr()),
+                            PCWSTR::null(),
+                            PCWSTR::null(),
+                            SW_SHOWNORMAL,
+                        );
+                    }
+                }
+            }
             IDM_UNMOUNT_ALL => {
                 self.unmount_all();
                 self.show_window();
@@ -1368,12 +1695,30 @@ impl App {
             return;
         }
         let header = &*(lparam.0 as *const NMHDR);
-        if header.idFrom == IDC_LIST as usize && header.code == NM_DBLCLK {
-            self.mount_selected();
+        if header.idFrom == IDC_LIST as usize {
+            if header.code == NM_DBLCLK {
+                // Double-clicking a mounted row opens it instead of trying to
+                // mount it a second time.
+                let mounted = self
+                    .selected_index()
+                    .and_then(|index| self.entries.get(index))
+                    .is_some_and(|entry| {
+                        let key = source_key(&entry.source);
+                        self.mounts.iter().any(|mount| mount.key == key)
+                    });
+                if mounted {
+                    self.open_selected();
+                } else {
+                    self.mount_selected();
+                }
+            } else if header.code == LVN_ITEMCHANGED {
+                self.update_details();
+            }
         }
     }
 
     unsafe fn on_destroy(&mut self) {
+        self.persist_settings();
         self.remove_tray();
         if !self.log_window.0.is_null() {
             let _ = DestroyWindow(self.log_window);
@@ -1424,12 +1769,6 @@ impl App {
             }
             _ => None,
         }
-    }
-}
-
-impl Entry {
-    fn source_key_eq(&self, other: &MountSource) -> bool {
-        source_key(&self.source) == source_key(other)
     }
 }
 
@@ -1518,19 +1857,18 @@ fn fill_wide(destination: &mut [u16], text: &str) {
     }
 }
 
-fn human_size(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
-    let mut value = bytes as f64;
-    let mut unit = 0;
-    while value >= 1024.0 && unit < UNITS.len() - 1 {
-        value /= 1024.0;
-        unit += 1;
+/// Render the activity log as the text shown and written by "Save logs".
+fn format_log(entries: &[LogEntry]) -> String {
+    let mut text = String::new();
+    for entry in entries {
+        text.push_str(&entry.time);
+        text.push(' ');
+        text.push_str(entry.level.label());
+        text.push(' ');
+        text.push_str(&entry.message);
+        text.push_str("\r\n");
     }
-    if unit == 0 {
-        format!("{bytes} B")
-    } else {
-        format!("{value:.1} {}", UNITS[unit])
-    }
+    text
 }
 
 fn source_from_disk_path(path: &str) -> Option<MountSource> {
@@ -1556,5 +1894,68 @@ fn describe_source(source: &MountSource) -> String {
         MountSource::Partition(letter) => format!("Partition {letter}:"),
         MountSource::DiskPath(path) => path.clone(),
         MountSource::ImageFile(path) => path.display().to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> Option<std::path::PathBuf> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("test-images")
+            .join("xfs-16M.img");
+        path.is_file().then_some(path)
+    }
+
+    #[test]
+    fn image_entries_carry_the_superblock_summary() {
+        let Some(path) = fixture() else {
+            return;
+        };
+        let entry = App::image_entry(&path);
+        assert_eq!(
+            source_key(&entry.source),
+            source_key(&MountSource::ImageFile(path.clone()))
+        );
+        assert!(entry.details.contains("XFS v5"), "{}", entry.details);
+        assert!(
+            entry.details.contains("Writable mount") || entry.details.contains("writable mount")
+        );
+        assert!(entry.size > 0);
+        assert_eq!(entry.size % 4096, 0);
+    }
+
+    #[test]
+    fn log_export_keeps_severity_and_crlf_lines() {
+        let entries = vec![
+            LogEntry {
+                time: "10:00:00".to_string(),
+                level: LogLevel::Info,
+                message: "mounted".to_string(),
+            },
+            LogEntry {
+                time: "10:00:01".to_string(),
+                level: LogLevel::Error,
+                message: "failed".to_string(),
+            },
+        ];
+        assert_eq!(
+            format_log(&entries),
+            "10:00:00 INFO  mounted\r\n10:00:01 ERROR failed\r\n"
+        );
+        assert_eq!(format_log(&[]), "");
+    }
+
+    #[test]
+    fn unreadable_images_still_get_a_row_with_the_error() {
+        let entry = App::image_entry(std::path::Path::new(r"C:\does\not\exist.img"));
+        assert!(entry
+            .details
+            .starts_with("Could not read an XFS superblock"));
+        assert_eq!(entry.size, 0);
+        assert!(entry.label.is_empty());
     }
 }

@@ -1382,3 +1382,240 @@ fn unclean_unmount_is_reported_until_the_log_is_closed_cleanly() {
         "a clean unmount must clear the flag"
     );
 }
+
+#[test]
+fn reflink_shares_extents_and_writes_are_copy_on_write() {
+    let Some(fixture) = fixture_path() else {
+        return;
+    };
+    let temp = tempfile::NamedTempFile::new().unwrap();
+    std::fs::copy(fixture, temp.path()).unwrap();
+    let Some(fs) = open_writable_fixture(temp.path()) else {
+        return;
+    };
+    let fs = Arc::new(fs);
+    let root = fs.root_inode();
+
+    let source = fs.create_file(root, "shared.bin", 0o644).unwrap();
+    let data: Vec<u8> = (0..8192).map(|index| (index % 251) as u8).collect();
+    fs.write(source.ino, 0, &data).unwrap();
+    fs.flush_file(source.ino).unwrap();
+    assert_eq!(fs.stat(source.ino).unwrap().size, data.len() as u64);
+
+    // Sharing the extents, then dropping one owner, keeps the data.
+    let first = fs.reflink(source.ino, root, "shared-clone.bin").unwrap();
+    assert_eq!(first.size, data.len() as u64);
+    assert_eq!(read_all(&fs, first.ino, data.len() as u64), data);
+    fs.unlink(root, "shared-clone.bin", first.ino).unwrap();
+    assert_eq!(read_all(&fs, source.ino, data.len() as u64), data);
+
+    // A write into a shared file copies the extent first: the source is
+    // untouched and the clone sees the new bytes.
+    let clone = fs.reflink(source.ino, root, "cow-clone.bin").unwrap();
+    let patch = b"COW";
+    fs.write(clone.ino, 0, patch).unwrap();
+    fs.flush_file(clone.ino).unwrap();
+    let mut expected = data.clone();
+    expected[..patch.len()].copy_from_slice(patch);
+    assert_eq!(read_all(&fs, clone.ino, data.len() as u64), expected);
+    assert_eq!(read_all(&fs, source.ino, data.len() as u64), data);
+
+    fs.shutdown().unwrap();
+    drop(fs);
+
+    let reopened = XfsVfs::read_only(Arc::new(FileDevice::open(temp.path()).unwrap())).unwrap();
+    assert_eq!(read_all(&reopened, source.ino, data.len() as u64), data);
+}
+
+#[test]
+fn create_with_acl_applies_mode_and_access_acl_atomically() {
+    let Some(fixture) = fixture_path() else {
+        return;
+    };
+    let temp = tempfile::NamedTempFile::new().unwrap();
+    std::fs::copy(fixture, temp.path()).unwrap();
+    let Some(fs) = open_writable_fixture(temp.path()) else {
+        return;
+    };
+    let root = fs.root_inode();
+
+    // struct xfs_acl: user_obj rwx, user 1000 r--, group_obj ---, mask r--,
+    // other ---.
+    let entries: [(u32, u32, u16); 5] = [
+        (1, u32::MAX, 7),
+        (2, 1000, 4),
+        (4, u32::MAX, 0),
+        (0x10, u32::MAX, 4),
+        (0x20, u32::MAX, 0),
+    ];
+    let mut acl = Vec::new();
+    acl.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+    for (tag, id, perm) in entries {
+        acl.extend_from_slice(&tag.to_be_bytes());
+        acl.extend_from_slice(&id.to_be_bytes());
+        acl.extend_from_slice(&perm.to_be_bytes());
+        acl.extend_from_slice(&0u16.to_be_bytes());
+    }
+
+    let created = fs
+        .create_file_with_acl(root, "restricted.txt", 0o700, Some(&acl))
+        .unwrap();
+    let info = fs.stat(created.ino).unwrap();
+    assert_eq!(
+        info.mode & 0o777,
+        0o700,
+        "the restrictive mode must be kept"
+    );
+    assert_ne!(info.mode & 0o777, 0o644);
+    let stored = fs.read_posix_acl(created.ino).unwrap().expect("ACL stored");
+    assert_eq!(stored.access.as_deref(), Some(acl.as_slice()));
+
+    // An ACL that the writer cannot apply atomically is refused, not dropped.
+    let directory = fs
+        .create_directory_with_acl(root, "restricted-dir", 0o750, Some(&acl))
+        .unwrap();
+    assert_eq!(fs.stat(directory.ino).unwrap().mode & 0o777, 0o750);
+
+    fs.shutdown().unwrap();
+    drop(fs);
+    let reopened = XfsVfs::read_only(Arc::new(FileDevice::open(temp.path()).unwrap())).unwrap();
+    let stored = reopened
+        .read_posix_acl(created.ino)
+        .unwrap()
+        .expect("ACL persisted");
+    assert_eq!(stored.access.as_deref(), Some(acl.as_slice()));
+    assert_eq!(reopened.stat(created.ino).unwrap().mode & 0o777, 0o700);
+}
+
+#[test]
+fn set_acl_narrows_mode_and_stores_the_acl() {
+    let Some(fixture) = fixture_path() else {
+        return;
+    };
+    let temp = tempfile::NamedTempFile::new().unwrap();
+    std::fs::copy(fixture, temp.path()).unwrap();
+    let Some(fs) = open_writable_fixture(temp.path()) else {
+        return;
+    };
+    let root = fs.root_inode();
+    let file = fs.create_file(root, "acl-target.txt", 0o644).unwrap();
+    fs.write(file.ino, 0, b"data").unwrap();
+    fs.flush_file(file.ino).unwrap();
+    assert_eq!(fs.stat(file.ino).unwrap().mode & 0o777, 0o644);
+
+    // Restrictive DACL: user_obj rwx, group_obj ---, mask ---, other ---.
+    let entries: [(u32, u32, u16); 4] = [
+        (1, u32::MAX, 7),
+        (4, u32::MAX, 0),
+        (0x10, u32::MAX, 0),
+        (0x20, u32::MAX, 0),
+    ];
+    let mut acl = Vec::new();
+    acl.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+    for (tag, id, perm) in entries {
+        acl.extend_from_slice(&tag.to_be_bytes());
+        acl.extend_from_slice(&id.to_be_bytes());
+        acl.extend_from_slice(&perm.to_be_bytes());
+        acl.extend_from_slice(&0u16.to_be_bytes());
+    }
+
+    fs.set_acl(file.ino, 0o700, Some(&acl)).unwrap();
+    let info = fs.stat(file.ino).unwrap();
+    assert_eq!(info.mode & 0o777, 0o700, "the restrictive DACL must narrow");
+    assert_ne!(info.mode & 0o777, 0o644);
+    assert_eq!(
+        fs.read_posix_acl(file.ino)
+            .unwrap()
+            .unwrap()
+            .access
+            .as_deref(),
+        Some(acl.as_slice())
+    );
+
+    // Removing the extended ACL leaves only the mode bits.
+    fs.set_acl(file.ino, 0o600, None).unwrap();
+    assert_eq!(fs.stat(file.ino).unwrap().mode & 0o777, 0o600);
+    assert!(fs
+        .read_posix_acl(file.ino)
+        .unwrap()
+        .and_then(|acl| acl.access)
+        .is_none());
+}
+
+/// Encode entries in the XFS `struct xfs_acl` layout.
+fn xfs_acl(entries: &[(u32, u32, u16)]) -> Vec<u8> {
+    let mut raw = Vec::with_capacity(4 + entries.len() * 12);
+    raw.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+    for (tag, id, perm) in entries {
+        raw.extend_from_slice(&tag.to_be_bytes());
+        raw.extend_from_slice(&id.to_be_bytes());
+        raw.extend_from_slice(&perm.to_be_bytes());
+        raw.extend_from_slice(&0u16.to_be_bytes());
+    }
+    raw
+}
+
+#[test]
+fn default_acl_is_inherited_on_create() {
+    let Some(fixture) = fixture_path() else {
+        return;
+    };
+    let temp = tempfile::NamedTempFile::new().unwrap();
+    std::fs::copy(fixture, temp.path()).unwrap();
+    let Some(fs) = open_writable_fixture(temp.path()) else {
+        return;
+    };
+    let root = fs.root_inode();
+    // Restrictive default ACL: user_obj rwx, group_obj r-x, mask r-x,
+    // other ---.
+    let default = xfs_acl(&[
+        (1, u32::MAX, 7),
+        (4, u32::MAX, 5),
+        (0x10, u32::MAX, 5),
+        (0x20, u32::MAX, 0),
+    ]);
+    fs.set_xattr(root, "system.posix_acl_default", &default)
+        .unwrap();
+
+    // New files get the masked access ACL and keep no default ACL.
+    let file = fs.create_file(root, "inherited.txt", 0o644).unwrap();
+    assert_eq!(fs.stat(file.ino).unwrap().mode & 0o777, 0o640);
+    let access = fs
+        .read_posix_acl(file.ino)
+        .unwrap()
+        .expect("inherited ACL")
+        .access
+        .expect("access ACL");
+    assert_eq!(access.len(), 4 + 4 * 12);
+    assert!(fs
+        .read_posix_acl(file.ino)
+        .unwrap()
+        .unwrap()
+        .default
+        .is_none());
+
+    // New directories inherit the default ACL as their own default ACL.
+    let directory = fs.create_directory(root, "inherited-dir", 0o755).unwrap();
+    assert_eq!(fs.stat(directory.ino).unwrap().mode & 0o777, 0o750);
+    let directory_acl = fs.read_posix_acl(directory.ino).unwrap().unwrap();
+    assert!(directory_acl.access.is_some());
+
+    fs.shutdown().unwrap();
+    drop(fs);
+
+    let reopened = XfsVfs::read_only(Arc::new(FileDevice::open(temp.path()).unwrap())).unwrap();
+    assert_eq!(reopened.stat(file.ino).unwrap().mode & 0o777, 0o640);
+    assert!(reopened
+        .read_posix_acl(file.ino)
+        .unwrap()
+        .unwrap()
+        .access
+        .is_some());
+    // The inherited default ACL is stored as the directory xattr.
+    assert_eq!(
+        reopened
+            .get_xattr(directory.ino, "system.posix_acl_default")
+            .unwrap(),
+        default
+    );
+}

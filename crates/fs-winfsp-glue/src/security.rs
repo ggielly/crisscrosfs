@@ -52,6 +52,8 @@ const SE_SELF_RELATIVE: u16 = 0x8000;
 const ACL_REVISION: u8 = 2;
 const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
 const ACCESS_DENIED_ACE_TYPE: u8 = 1;
+/// ACE applies to children only (inheritance), not to the object itself.
+const INHERIT_ONLY_ACE: u8 = 0x08;
 
 /// `FILE_GENERIC_READ`.
 const FILE_GENERIC_READ: u32 = 0x0012_0089;
@@ -321,6 +323,245 @@ fn build_security_descriptor(owner: &[u8], group: &[u8], aces: &[(u8, u32, &[u8]
     sd
 }
 
+/// POSIX permissions derived from a Windows DACL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PosixSecurity {
+    /// Permission bits only (no file-type bits).
+    pub mode: u32,
+    /// Raw `system.posix_acl_access` value in XFS layout, when the DACL has
+    /// named entries and therefore needs an explicit mask.
+    pub access_acl: Option<Vec<u8>>,
+}
+
+/// One ACE of a parsed DACL.
+struct DaclAce {
+    ace_type: u8,
+    flags: u8,
+    mask: u32,
+    sid: Vec<u8>,
+}
+
+/// POSIX class a SID represents.
+enum AclClass {
+    Owner,
+    OwningGroup,
+    Other,
+    User(u32),
+    Group(u32),
+    Unmapped,
+}
+
+/// Permissions accumulated per POSIX class.
+#[derive(Default)]
+struct ClassPerms {
+    owner: u8,
+    group: u8,
+    other: u8,
+    users: BTreeMap<u32, u8>,
+    groups: BTreeMap<u32, u8>,
+}
+
+impl ClassPerms {
+    fn add(&mut self, class: AclClass, bits: u8) {
+        match class {
+            AclClass::Owner => self.owner |= bits,
+            AclClass::OwningGroup => self.group |= bits,
+            AclClass::Other => self.other |= bits,
+            AclClass::User(uid) => *self.users.entry(uid).or_default() |= bits,
+            AclClass::Group(gid) => *self.groups.entry(gid).or_default() |= bits,
+            AclClass::Unmapped => {}
+        }
+    }
+
+    /// Apply an unattributable deny to every class.
+    fn add_to_all(&mut self, bits: u8) {
+        self.owner |= bits;
+        self.group |= bits;
+        self.other |= bits;
+        for value in self.users.values_mut() {
+            *value |= bits;
+        }
+        for value in self.groups.values_mut() {
+            *value |= bits;
+        }
+    }
+}
+
+/// `deny` wins over `allow`, matching Windows evaluation order.
+fn apply_deny(allow: &mut ClassPerms, deny: &ClassPerms) {
+    allow.owner &= !deny.owner;
+    allow.group &= !deny.group;
+    allow.other &= !deny.other;
+    for (uid, bits) in &deny.users {
+        if let Some(value) = allow.users.get_mut(uid) {
+            *value &= !bits;
+        }
+    }
+    for (gid, bits) in &deny.groups {
+        if let Some(value) = allow.groups.get_mut(gid) {
+            *value &= !bits;
+        }
+    }
+}
+
+fn read_le_u16(bytes: &[u8], offset: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(
+        bytes.get(offset..offset + 2)?.try_into().ok()?,
+    ))
+}
+
+fn read_le_u32(bytes: &[u8], offset: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(
+        bytes.get(offset..offset + 4)?.try_into().ok()?,
+    ))
+}
+
+/// Parse the DACL of a self-relative security descriptor.
+///
+/// `Ok(None)` means the descriptor carries no DACL (which grants everyone
+/// full access on Windows).
+fn parse_dacl(descriptor: &[u8]) -> Option<Vec<DaclAce>> {
+    let control = read_le_u16(descriptor, 2)?;
+    if control & SE_SELF_RELATIVE == 0 {
+        return None;
+    }
+    if control & SE_DACL_PRESENT == 0 {
+        return Some(Vec::new());
+    }
+    let dacl_offset = read_le_u32(descriptor, 16)? as usize;
+    if dacl_offset == 0 {
+        return Some(Vec::new());
+    }
+    let acl_size = read_le_u16(descriptor, dacl_offset + 2)? as usize;
+    let ace_count = read_le_u16(descriptor, dacl_offset + 4)? as usize;
+    if acl_size < ACL_HEADER_SIZE || dacl_offset + acl_size > descriptor.len() {
+        return None;
+    }
+    let mut aces = Vec::with_capacity(ace_count);
+    let mut offset = dacl_offset + ACL_HEADER_SIZE;
+    for _ in 0..ace_count {
+        let ace_size = read_le_u16(descriptor, offset + 2)? as usize;
+        if ace_size < ACE_HEADER_SIZE || offset + ace_size > descriptor.len() {
+            return None;
+        }
+        aces.push(DaclAce {
+            ace_type: descriptor[offset],
+            flags: descriptor[offset + 1],
+            mask: read_le_u32(descriptor, offset + 4)?,
+            sid: descriptor[offset + ACE_HEADER_SIZE..offset + ace_size].to_vec(),
+        });
+        offset += ace_size;
+    }
+    Some(aces)
+}
+
+/// Whether a self-relative descriptor carries a DACL.
+pub fn has_dacl(descriptor: &[u8]) -> bool {
+    read_le_u16(descriptor, 2).is_some_and(|control| control & SE_DACL_PRESENT != 0)
+        && read_le_u32(descriptor, 16).is_some_and(|offset| offset != 0)
+}
+
+/// Owner or group SID stored in a self-relative descriptor (`field` is the
+/// offset of the SID pointer: 4 for owner, 8 for group).
+fn descriptor_sid(descriptor: &[u8], field: usize) -> Option<Vec<u8>> {
+    let offset = read_le_u32(descriptor, field)? as usize;
+    if offset == 0 {
+        return None;
+    }
+    let count = *descriptor.get(offset + 1)? as usize;
+    let length = 8usize.checked_add(count.checked_mul(4)?)?;
+    descriptor.get(offset..offset + length).map(<[u8]>::to_vec)
+}
+
+/// Translate an access mask into POSIX permission bits.
+fn permission_bits(mask: u32) -> u8 {
+    // GENERIC_* bits must be expanded by hand: their standard rights
+    // (READ_CONTROL, SYNCHRONIZE, ...) overlap, so intersecting a mask with
+    // FILE_GENERIC_EXECUTE would report execute for a read/write ACE.
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const GENERIC_EXECUTE: u32 = 0x2000_0000;
+
+    let mut bits = 0;
+    // FILE_READ_DATA / FILE_LIST_DIRECTORY, FILE_READ_EA, or GENERIC_READ.
+    if mask & (0x0000_0001 | 0x0000_0008) != 0 || mask & GENERIC_READ != 0 {
+        bits |= 0b100;
+    }
+    // FILE_WRITE_DATA / FILE_ADD_FILE, FILE_APPEND_DATA, FILE_WRITE_EA, or
+    // GENERIC_WRITE.
+    if mask & (0x0000_0002 | 0x0000_0004 | 0x0000_0010) != 0 || mask & GENERIC_WRITE != 0 {
+        bits |= 0b010;
+    }
+    // FILE_EXECUTE / FILE_TRAVERSE or GENERIC_EXECUTE.
+    if mask & 0x0000_0020 != 0 || mask & GENERIC_EXECUTE != 0 {
+        bits |= 0b001;
+    }
+    bits
+}
+
+/// Encode entries in the XFS on-disk `struct xfs_acl` layout.
+fn encode_xfs_acl(classes: &ClassPerms, mask: u8) -> Vec<u8> {
+    let mut entries: Vec<(AclEntryTag, u32, u8)> =
+        vec![(AclEntryTag::UserObj, u32::MAX, classes.owner)];
+    for (uid, bits) in &classes.users {
+        entries.push((AclEntryTag::User, *uid, *bits));
+    }
+    entries.push((AclEntryTag::GroupObj, u32::MAX, classes.group));
+    for (gid, bits) in &classes.groups {
+        entries.push((AclEntryTag::Group, *gid, *bits));
+    }
+    entries.push((AclEntryTag::Mask, u32::MAX, mask));
+    entries.push((AclEntryTag::Other, u32::MAX, classes.other));
+
+    let mut raw = Vec::with_capacity(4 + entries.len() * 12);
+    raw.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+    for (tag, id, perm) in entries {
+        raw.extend_from_slice(&(tag as u16 as u32).to_be_bytes());
+        raw.extend_from_slice(&id.to_be_bytes());
+        raw.extend_from_slice(&u16::from(perm).to_be_bytes());
+        raw.extend_from_slice(&0u16.to_be_bytes());
+    }
+    raw
+}
+
+/// Copy a self-relative security descriptor into an owned buffer.
+///
+/// # Safety
+/// `descriptor` must be null or point to a valid self-relative
+/// `SECURITY_DESCRIPTOR`, which WinFsp guarantees for the create callback.
+pub unsafe fn copy_security_descriptor(descriptor: Option<&[std::ffi::c_void]>) -> Option<Vec<u8>> {
+    // WinFsp only guarantees a pointer; the slice length is not the
+    // descriptor length, so it is ignored and the sizes are read from the
+    // descriptor itself.
+    let pointer = descriptor?.as_ptr() as *const u8;
+    let read_u16 = |offset: usize| std::ptr::read_unaligned(pointer.add(offset) as *const u16);
+    let read_u32 = |offset: usize| std::ptr::read_unaligned(pointer.add(offset) as *const u32);
+    let control = u16::from_le(read_u16(2));
+    if control & SE_SELF_RELATIVE == 0 {
+        return None;
+    }
+    let mut end = 20usize;
+    // Owner and group SIDs.
+    for field in [4usize, 8] {
+        let offset = u32::from_le(read_u32(field)) as usize;
+        if offset != 0 {
+            let count = *pointer.add(offset + 1) as usize;
+            end = end.max(offset + 8 + count * 4);
+        }
+    }
+    // SACL and DACL.
+    for field in [12usize, 16] {
+        let offset = u32::from_le(read_u32(field)) as usize;
+        if offset != 0 {
+            let size = u16::from_le(read_u16(offset + 2)) as usize;
+            end = end.max(offset + size.max(8));
+        }
+    }
+    let mut buffer = vec![0u8; end];
+    std::ptr::copy_nonoverlapping(pointer, buffer.as_mut_ptr(), end);
+    Some(buffer)
+}
+
 type DescriptorKey = (u32, u32, u32, Option<Arc<[u8]>>);
 type SharedDescriptor = Arc<[u8]>;
 type DescriptorCache = HashMap<DescriptorKey, SharedDescriptor>;
@@ -396,6 +637,102 @@ impl AclMapper {
             administrators_sid: administrators_sid(),
             descriptors: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Translate a Windows DACL into a POSIX mode and access ACL.
+    ///
+    /// ACEs are attributed to the POSIX owner, owning group, other class or a
+    /// mapped named user/group. Deny ACEs win over allow ACEs. An allow ACE
+    /// for an unmapped SID is dropped (restrictive); a deny ACE for an unmapped
+    /// SID is applied to every class (also restrictive). Inheritance-only ACEs
+    /// describe children and are ignored for the object itself.
+    pub fn descriptor_to_posix(
+        &self,
+        descriptor: &[u8],
+        is_directory: bool,
+    ) -> fs_abstraction::FsResult<PosixSecurity> {
+        let Some(aces) = parse_dacl(descriptor) else {
+            return Err(fs_abstraction::FsError::InvalidArgument);
+        };
+        if aces.is_empty() {
+            // No DACL (or an empty one): keep the historical defaults instead
+            // of granting everyone full access.
+            return Ok(PosixSecurity {
+                mode: if is_directory { 0o755 } else { 0o644 },
+                access_acl: None,
+            });
+        }
+        // A modification descriptor may carry only the DACL; fall back to
+        // the root mappings so the owner/group ACEs still land in the right
+        // POSIX class.
+        let owner_sid = descriptor_sid(descriptor, 4).or_else(|| self.uid_map.get(&0).cloned());
+        let group_sid = descriptor_sid(descriptor, 8).or_else(|| self.gid_map.get(&0).cloned());
+        let mut allow = ClassPerms::default();
+        let mut deny = ClassPerms::default();
+        for ace in &aces {
+            if ace.flags & INHERIT_ONLY_ACE != 0 {
+                continue;
+            }
+            let bits = permission_bits(ace.mask);
+            if bits == 0 {
+                continue;
+            }
+            let class = self.classify(&ace.sid, owner_sid.as_deref(), group_sid.as_deref());
+            match ace.ace_type {
+                ACCESS_ALLOWED_ACE_TYPE => allow.add(class, bits),
+                ACCESS_DENIED_ACE_TYPE => match class {
+                    AclClass::Unmapped => deny.add_to_all(bits),
+                    class => deny.add(class, bits),
+                },
+                // Audit and alarm ACEs do not affect access.
+                _ => {}
+            }
+        }
+        apply_deny(&mut allow, &deny);
+
+        let has_named = !allow.users.is_empty() || !allow.groups.is_empty();
+        let mask = if has_named {
+            let mut mask = allow.group;
+            for bits in allow.users.values().chain(allow.groups.values()) {
+                mask |= bits;
+            }
+            Some(mask)
+        } else {
+            None
+        };
+        let mode = (u32::from(allow.owner) << 6)
+            | (u32::from(mask.unwrap_or(allow.group)) << 3)
+            | u32::from(allow.other);
+        let access_acl = mask.map(|mask| encode_xfs_acl(&allow, mask));
+        Ok(PosixSecurity { mode, access_acl })
+    }
+
+    /// Map a SID to its POSIX class.
+    fn classify(&self, sid: &[u8], owner_sid: Option<&[u8]>, group_sid: Option<&[u8]>) -> AclClass {
+        if owner_sid.is_some_and(|owner| owner == sid) {
+            return AclClass::Owner;
+        }
+        if sid == self.everyone_sid.as_slice() {
+            return AclClass::Other;
+        }
+        if group_sid.is_some_and(|group| group == sid) {
+            return AclClass::OwningGroup;
+        }
+        if let Some((uid, _)) = self
+            .uid_map
+            .iter()
+            .find(|(_, mapped)| mapped.as_slice() == sid)
+        {
+            return AclClass::User(*uid);
+        }
+        if let Some((gid, _)) = self
+            .gid_map
+            .iter()
+            .find(|(_, mapped)| mapped.as_slice() == sid)
+        {
+            return AclClass::Group(*gid);
+        }
+        AclClass::Unmapped
     }
 
     /// Builds the self-relative security descriptor for `info`.
@@ -893,6 +1230,151 @@ mod tests {
             acl_count(&mapper.security_descriptor(&with_acl(base, unmapped_named_user))),
             0
         );
+    }
+
+    #[test]
+    fn self_relative_descriptors_are_copied_exactly() {
+        let mapper = root_mapper(false);
+        let owner = mapper.uid_map[&0].clone();
+        let group = mapper.gid_map[&0].clone();
+        let descriptor = build_security_descriptor(
+            &owner,
+            &group,
+            &[(ACCESS_ALLOWED_ACE_TYPE, FILE_GENERIC_READ, &owner)],
+        );
+        let slice = unsafe {
+            std::slice::from_raw_parts(
+                descriptor.as_ptr() as *const std::ffi::c_void,
+                descriptor.len(),
+            )
+        };
+        let copied = unsafe { copy_security_descriptor(Some(slice)) }.unwrap();
+        assert_eq!(copied, descriptor);
+        assert!(unsafe { copy_security_descriptor(None) }.is_none());
+    }
+
+    #[test]
+    fn restrictive_descriptor_is_not_widened_to_the_defaults() {
+        let mapper = root_mapper(false);
+        for (mode, is_directory) in [(0o100700u32, false), (0o040700u32, true)] {
+            let info = info(
+                mode,
+                0,
+                0,
+                if is_directory {
+                    VfsFileType::Directory
+                } else {
+                    VfsFileType::RegularFile
+                },
+            );
+            let descriptor = mapper.security_descriptor(&info);
+            let posix = mapper
+                .descriptor_to_posix(&descriptor, is_directory)
+                .unwrap();
+            assert_eq!(posix.mode, 0o700, "mode {mode:o}");
+            assert_ne!(posix.mode, 0o644);
+            assert_ne!(posix.mode, 0o755);
+            assert!(posix.access_acl.is_none());
+        }
+    }
+
+    #[test]
+    fn deny_aces_win_over_allow_aces() {
+        let mapper = root_mapper(false);
+        let owner = mapper.uid_map[&0].clone();
+        let group = mapper.gid_map[&0].clone();
+        let everyone = mapper.everyone_sid.clone();
+        let descriptor = build_security_descriptor(
+            &owner,
+            &group,
+            &[
+                (ACCESS_ALLOWED_ACE_TYPE, 0x1 | 0x2 | 0x20, &everyone),
+                (ACCESS_DENIED_ACE_TYPE, 0x2, &everyone),
+            ],
+        );
+        let posix = mapper.descriptor_to_posix(&descriptor, false).unwrap();
+        // The DACL has no owner ACE, so the POSIX owner class gets nothing.
+        assert_eq!(posix.mode, 0o005, "{posix:?}");
+    }
+
+    #[test]
+    fn named_entries_become_a_posix_acl_with_a_mask() {
+        let named_sid = sid([0, 0, 0, 0, 0, 5], &[21, 1, 2, 3, 1001]);
+        let mapper = AclMapper::with_mappings(
+            false,
+            BTreeMap::from([(1000, named_sid.clone())]),
+            BTreeMap::new(),
+        );
+        let owner = mapper.uid_map[&0].clone();
+        let group = mapper.gid_map[&0].clone();
+        let descriptor = build_security_descriptor(
+            &owner,
+            &group,
+            &[
+                (
+                    ACCESS_ALLOWED_ACE_TYPE,
+                    FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE,
+                    &owner,
+                ),
+                (ACCESS_ALLOWED_ACE_TYPE, 0x1, &named_sid),
+            ],
+        );
+        let posix = mapper.descriptor_to_posix(&descriptor, false).unwrap();
+        // The mask covers the named entry, so the group bits become the mask.
+        // The mask (read) becomes the group bits of the mode.
+        assert_eq!(posix.mode, 0o740, "{posix:?}");
+        let acl = posix.access_acl.expect("named entries need a mask");
+        let parsed = xfs_rs::attr::PosixAcl::parse(&acl).unwrap();
+        assert!(parsed
+            .entries()
+            .iter()
+            .any(|entry| entry.tag == AclEntryTag::User
+                && entry.id == 1000
+                && entry.perm == 0b100));
+        assert!(parsed
+            .entries()
+            .iter()
+            .any(|entry| entry.tag == AclEntryTag::Mask));
+    }
+
+    #[test]
+    fn modification_descriptor_without_owner_still_maps_the_owner_class() {
+        let mapper = root_mapper(false);
+        let owner = mapper.uid_map[&0].clone();
+        let group = mapper.gid_map[&0].clone();
+        let full = build_security_descriptor(
+            &owner,
+            &group,
+            &[(
+                ACCESS_ALLOWED_ACE_TYPE,
+                FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+                &owner,
+            )],
+        );
+        assert!(has_dacl(&full));
+        let mut modification = full.clone();
+        // SetSecurity descriptors may carry only the DACL.
+        modification[4..12].fill(0);
+        let posix = mapper.descriptor_to_posix(&modification, false).unwrap();
+        assert_eq!(posix.mode, 0o600);
+
+        // A descriptor without a DACL must not be turned into defaults.
+        let mut no_dacl = full;
+        let control = u16::from_le_bytes([no_dacl[2], no_dacl[3]]) & !SE_DACL_PRESENT;
+        no_dacl[2..4].copy_from_slice(&control.to_le_bytes());
+        assert!(!has_dacl(&no_dacl));
+    }
+
+    #[test]
+    fn malformed_descriptors_are_rejected() {
+        let mapper = root_mapper(false);
+        assert!(mapper.descriptor_to_posix(&[], false).is_err());
+        assert!(mapper
+            .descriptor_to_posix(
+                &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                false
+            )
+            .is_err());
     }
 
     #[test]

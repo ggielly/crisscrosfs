@@ -373,6 +373,58 @@ pub trait VfsFileSystem: Send + Sync {
         Err(FsError::ReadOnly)
     }
 
+    /// Replaces the permission bits and access ACL of an inode atomically.
+    ///
+    /// `acl` is the raw `system.posix_acl_access` value; `None` removes the
+    /// extended ACL and leaves only the mode bits. Backends that cannot apply
+    /// both in one transaction return `NotSupported`.
+    fn set_acl(&self, _ino: u64, _mode: u32, _acl: Option<&[u8]>) -> FsResult<()> {
+        Err(FsError::NotSupported)
+    }
+
+    /// Creates a regular file with an initial access ACL.
+    ///
+    /// `acl` is the raw `system.posix_acl_access` value. The ACL must be
+    /// applied in the same transaction as the creation: a backend that cannot
+    /// do that returns `NotSupported` instead of creating the file without it,
+    /// which would silently widen access.
+    fn create_file_with_acl(
+        &self,
+        parent_ino: u64,
+        name: &str,
+        mode: u32,
+        acl: Option<&[u8]>,
+    ) -> FsResult<VfsFileInfo> {
+        if acl.is_some() {
+            return Err(FsError::NotSupported);
+        }
+        self.create_file(parent_ino, name, mode)
+    }
+
+    /// Creates a directory with an initial access ACL, atomically.
+    fn create_directory_with_acl(
+        &self,
+        parent_ino: u64,
+        name: &str,
+        mode: u32,
+        acl: Option<&[u8]>,
+    ) -> FsResult<VfsFileInfo> {
+        if acl.is_some() {
+            return Err(FsError::NotSupported);
+        }
+        self.create_directory(parent_ino, name, mode)
+    }
+
+    /// Creates a copy-on-write clone of a file's data (reflink).
+    ///
+    /// The new file starts with the source's contents and size, but its data
+    /// extents are shared, so a later write to either file must copy the
+    /// affected blocks first. Backends without reflink support return
+    /// `NotSupported`.
+    fn reflink(&self, _source_ino: u64, _parent_ino: u64, _name: &str) -> FsResult<VfsFileInfo> {
+        Err(FsError::NotSupported)
+    }
+
     /// Removes a file or empty directory.
     ///
     /// # Arguments

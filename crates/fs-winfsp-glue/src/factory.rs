@@ -17,6 +17,15 @@ pub fn detect_and_create(
     device: Arc<dyn BlockDevice>,
     read_only: bool,
 ) -> FsResult<Arc<dyn VfsFileSystem>> {
+    detect_and_create_with_log(device, None, read_only)
+}
+
+/// Detect filesystem type, optionally with a separate external log device.
+pub fn detect_and_create_with_log(
+    device: Arc<dyn BlockDevice>,
+    log_device: Option<Arc<dyn BlockDevice>>,
+    read_only: bool,
+) -> FsResult<Arc<dyn VfsFileSystem>> {
     // Buffer size must be sector-aligned (512 bytes) for Windows volume access
     // btrfs magic is at offset 65600..65608, so we need at least 65608 bytes
     // Round up to 66048 (129 sectors of 512 bytes)
@@ -26,7 +35,9 @@ pub fn detect_and_create(
     // XFS: magic at offset 0
     if buffer.len() >= 4 && &buffer[0..4] == XFS_MAGIC {
         info!("Detected XFS filesystem");
-        return Ok(Arc::new(XfsVfs::with_options(device, read_only)?));
+        return Ok(Arc::new(XfsVfs::with_options_and_log(
+            device, log_device, read_only,
+        )?));
     }
 
     // ext4: superblock at offset 1024, magic at offset 0x38 (56) within

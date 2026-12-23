@@ -62,6 +62,17 @@ pub struct RefcountTree {
 }
 
 impl RefcountTree {
+    /// Build an in-memory single-leaf tree rooted at `block`.
+    ///
+    /// Used by callers that create a tree from scratch (the formatter and
+    /// tests); a parsed tree keeps its on-disk levels instead.
+    pub fn new_leaf(block: u32, records: Vec<RefcountRec>) -> Self {
+        Self {
+            records,
+            levels: vec![vec![block]],
+        }
+    }
+
     /// Parse and validate a complete REFCOUNBT.
     ///
     /// `root_block` is AG-relative and `root_level` is the btree level stored

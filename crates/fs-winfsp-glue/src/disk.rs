@@ -364,7 +364,10 @@ impl DiskReader for ImageFileReader {
         }
         #[cfg(not(windows))]
         {
-            let mut file = self.file.lock().unwrap();
+            let mut file = self
+                .file
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             file.seek(SeekFrom::Start(offset))?;
             let bytes_read = file.read(buffer)?;
             Ok(bytes_read)
@@ -508,7 +511,10 @@ impl DiskReader for ImageFileWriter {
         }
         #[cfg(not(windows))]
         {
-            let mut file = self.file.lock().unwrap();
+            let mut file = self
+                .file
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             file.seek(SeekFrom::Start(offset))?;
             let bytes_read = file.read(buffer)?;
             Ok(bytes_read)
@@ -540,7 +546,10 @@ impl DiskWriter for ImageFileWriter {
         {
             use std::io::Write;
 
-            let mut file = self.file.lock().unwrap();
+            let mut file = self
+                .file
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             file.seek(SeekFrom::Start(offset))?;
             let bytes_written = file.write(data)?;
             Ok(bytes_written)
@@ -554,7 +563,10 @@ impl DiskWriter for ImageFileWriter {
         }
         #[cfg(not(windows))]
         {
-            let file = self.file.lock().unwrap();
+            let file = self
+                .file
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             file.sync_all()?;
         }
         Ok(())
@@ -2020,7 +2032,10 @@ mod tests {
             let offset = usize::try_from(offset).map_err(|_| {
                 XfsWinfspError::InvalidArgument("Test offset does not fit usize".to_string())
             })?;
-            let data = self.data.lock().unwrap();
+            let data = self
+                .data
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if offset >= data.len() || buffer.is_empty() {
                 return Ok(0);
             }
@@ -2030,7 +2045,10 @@ mod tests {
         }
 
         fn total_size(&self) -> u64 {
-            self.data.lock().unwrap().len() as u64
+            self.data
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len() as u64
         }
 
         fn get_sector_size(&self) -> u32 {
@@ -2081,7 +2099,11 @@ mod tests {
             let offset = usize::try_from(offset).map_err(|_| {
                 XfsWinfspError::InvalidArgument("Test offset does not fit usize".to_string())
             })?;
-            let mut storage = self.disk.data.lock().unwrap();
+            let mut storage = self
+                .disk
+                .data
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if offset >= storage.len() || data.is_empty() {
                 return Ok(0);
             }

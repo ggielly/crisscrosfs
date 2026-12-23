@@ -364,6 +364,8 @@ struct AttrEntry {
     value: Vec<u8>,
     /// Remote value location and length, when the value is not inline.
     remote: Option<(u32, u32)>,
+    /// Explicit leaf-entry hash; `None` uses the standard name hash.
+    hash: Option<u32>,
 }
 
 impl WriteContext<'_> {
@@ -477,7 +479,7 @@ impl WriteContext<'_> {
             let existing = extents
                 .iter()
                 .position(|extent| extent.contains_file_block(file_block));
-            let (disk_block, zero_first) = if let Some(index) = existing {
+            let (mut disk_block, mut zero_first) = if let Some(index) = existing {
                 (
                     extents[index].translate(file_block)?,
                     extents[index].is_unwritten,
@@ -503,6 +505,13 @@ impl WriteContext<'_> {
                 coalesce_extents(&mut extents)?;
                 (disk_block, true)
             };
+            if self.allocator.is_extent_shared(disk_block, 1)? {
+                // Copy-on-write: this file gets a private copy of the extent
+                // before any byte is changed, and the old blocks lose one
+                // reference instead of being modified in place.
+                disk_block = self.cow_copy_extent(ino, file_block, &mut extents)?;
+                zero_first = false;
+            }
             self.allocator.ensure_extent_unshared(disk_block, 1)?;
             if zero_first {
                 let zeros = vec![0u8; block_size as usize];
@@ -834,6 +843,7 @@ impl WriteContext<'_> {
                     flags: attr.flags,
                     value: attr.value,
                     remote: None,
+                    hash: None,
                 })
                 .collect();
             return Ok((entries, Vec::new(), Vec::new()));
@@ -894,6 +904,7 @@ impl WriteContext<'_> {
                 flags: attr.flags & !xfs_rs::attr::XFS_ATTR_LOCAL,
                 value: attr.value.unwrap_or_default(),
                 remote,
+                hash: None,
             });
         }
         Ok((entries, extents, bmbt_blocks))
@@ -1076,27 +1087,59 @@ impl WriteContext<'_> {
         // XFS stores the user-namespace suffix and encodes the namespace in
         // the entry flags; the VFS presents "user.<suffix>".
         let (namespace, storage_name) = crate::xattr::namespace_from_name(name)?;
+        let location = self.inode_location(ino)?;
+        let mut inode = self.read_inode(ino, location)?;
+        let raw_block =
+            self.read_block(location.block_offset / u64::from(self.superblock.block_size))?;
+        let inode_end = location
+            .offset_in_block
+            .checked_add(location.inode_size)
+            .ok_or(FsError::ArithmeticOverflow)?;
+        let raw_inode = raw_block
+            .get(location.offset_in_block..inode_end)
+            .ok_or(FsError::Corrupted)?;
+        let mut batch = WriteBatch::new();
+        self.stage_xattr_inode(
+            &mut batch,
+            ino,
+            location,
+            &mut inode,
+            raw_inode,
+            namespace,
+            storage_name,
+            value,
+            false,
+        )?;
+        self.commit_batch(&mut batch)
+    }
+
+    /// Stage a namespace-attribute change into an inode already owned by the
+    /// caller. `raw_inode` must be the inode's on-disk image; the inode's
+    /// attribute-fork fields are updated in memory and the complete inode is
+    /// staged into `batch`.
+    #[allow(clippy::too_many_arguments)]
+    fn stage_xattr_inode(
+        &mut self,
+        batch: &mut WriteBatch,
+        ino: u64,
+        location: InodeLocation,
+        inode: &mut Inode,
+        raw_inode: &[u8],
+        namespace: u8,
+        storage_name: &[u8],
+        value: Option<&[u8]>,
+        missing_ok: bool,
+    ) -> FsResult<()> {
         if storage_name.is_empty() || storage_name.len() > 255 || storage_name.contains(&0) {
             return Err(FsError::InvalidArgument);
         }
         if value.is_some_and(|value| value.len() > u16::MAX as usize) {
             return Err(FsError::NotSupported);
         }
-        let location = self.inode_location(ino)?;
         let inode_size = location.inode_size;
         let block_size = self.superblock.block_size as usize;
-        let mut inode = self.read_inode(ino, location)?;
-        let raw_block =
-            self.read_block(location.block_offset / u64::from(self.superblock.block_size))?;
-        let inode_end = location
-            .offset_in_block
-            .checked_add(inode_size)
-            .ok_or(FsError::ArithmeticOverflow)?;
-        let raw_inode = raw_block
-            .get(location.offset_in_block..inode_end)
-            .ok_or(FsError::Corrupted)?;
         let (mut entries, mut extents, mut old_bmbt_blocks) =
-            self.read_attr_fork(&inode, raw_inode, inode_size)?;
+            self.read_attr_fork(inode, raw_inode, inode_size)?;
         let old_attr_blocks = Self::attr_map_blocks(&extents) + old_bmbt_blocks.len() as u64;
 
         match value {
@@ -1110,11 +1153,20 @@ impl WriteContext<'_> {
                         self.free_remote_value(ino, block, len, &mut extents)?;
                     }
                 }
+                // Parent-pointer entries are looked up by XFS with the
+                // parent inode mixed into the name hash.
+                let hash = if namespace & xfs_rs::attr::XFS_ATTR_PARENT != 0 {
+                    let parent_ino = xfs_rs::attr::ParentRec::parse(value)?.parent_ino;
+                    Some(xfs_rs::attr::parent_hash(storage_name, parent_ino))
+                } else {
+                    None
+                };
                 entries.push(AttrEntry {
                     name: storage_name.to_vec(),
                     flags: namespace,
                     value: value.to_vec(),
                     remote: None,
+                    hash,
                 });
             }
             None => {
@@ -1122,6 +1174,10 @@ impl WriteContext<'_> {
                     entry.name == storage_name
                         && entry.flags & !xfs_rs::attr::XFS_ATTR_LOCAL == namespace
                 }) else {
+                    if missing_ok {
+                        // Nothing to remove: keep the inode exactly as it is.
+                        return self.stage_inode(batch, ino, location, inode);
+                    }
                     return Err(FsError::NotFound);
                 };
                 let old = entries.remove(index);
@@ -1132,13 +1188,14 @@ impl WriteContext<'_> {
         }
 
         let core_size = inode.core.data_fork_offset();
-        let data_required = Self::data_fork_required_len(&inode)?;
+        let data_required = Self::data_fork_required_len(inode)?;
         let min_forkoff = u8::try_from(
             data_required
                 .div_ceil(8)
                 .max(usize::from(!entries.is_empty())),
         )
         .map_err(|_| FsError::NoSpace)?;
+        let mut chosen_forkoff = min_forkoff;
 
         // Prefer the local shortform fork when every value is inline.
         let mut chosen_format = 0u8;
@@ -1162,6 +1219,17 @@ impl WriteContext<'_> {
                     .ok_or(FsError::NoSpace)?;
                 if attr_capacity >= local.len() {
                     chosen_format = xfs_rs::InodeFormat::Local.to_u8();
+                    // Give the attribute fork exactly what it needs and keep
+                    // the rest for the data fork, which must still be able to
+                    // hold an extent or a BMBT root later.
+                    chosen_forkoff = u8::try_from(
+                        inode_size
+                            .saturating_sub(core_size)
+                            .saturating_sub(local.len())
+                            / 8,
+                    )
+                    .map_err(|_| FsError::NoSpace)?
+                    .max(min_forkoff);
                     fork_image = local;
                 }
             }
@@ -1221,6 +1289,7 @@ impl WriteContext<'_> {
                         value_len: entry.remote.map(|remote| remote.1).unwrap_or_else(|| {
                             u32::try_from(entry.value.len()).unwrap_or(u32::MAX)
                         }),
+                        hash: entry.hash,
                     }
                 })
                 .collect();
@@ -1305,7 +1374,11 @@ impl WriteContext<'_> {
             old_bmbt_blocks.clear();
         }
         let new_attr_blocks = Self::attr_map_blocks(&extents) + new_bmbt_blocks;
-        inode.core.forkoff = if entries.is_empty() { 0 } else { min_forkoff };
+        inode.core.forkoff = if entries.is_empty() {
+            0
+        } else {
+            chosen_forkoff
+        };
         inode.core.aformat = chosen_format;
         inode.core.anextents = u16::try_from(extents.len()).map_err(|_| FsError::FileTooLarge)?;
         if inode.core.nrext64_anextents.is_some() {
@@ -1328,7 +1401,6 @@ impl WriteContext<'_> {
             true,
         )?;
 
-        let mut batch = WriteBatch::new();
         for (logical, raw) in leaf_image.into_iter().chain(
             remote_images
                 .into_iter()
@@ -1350,14 +1422,105 @@ impl WriteContext<'_> {
                 self.filesystem_size,
             )?;
         }
-        self.stage_inode_with_attr(
-            &mut batch,
+        self.stage_inode_with_attr(batch, ino, location, inode, Some(fork_image.as_slice()))
+    }
+
+    /// Whether the filesystem was created with parent pointers.
+    fn has_parent_pointers(&self) -> bool {
+        self.superblock.is_v5()
+            && (self.superblock.features_incompat & xfs_rs::XFS_SB_FEAT_INCOMPAT_PARENT) != 0
+    }
+
+    /// Stage one parent-pointer record update on `inode`.
+    ///
+    /// `parent` is `Some((inode, generation))` to add or replace the record for
+    /// `name`, or `None` to remove it. A no-op when parent pointers are off.
+    fn stage_parent_record(
+        &mut self,
+        batch: &mut WriteBatch,
+        ino: u64,
+        location: InodeLocation,
+        inode: &mut Inode,
+        name: &[u8],
+        parent: Option<(u64, u32)>,
+    ) -> FsResult<()> {
+        if !self.has_parent_pointers() {
+            return Ok(());
+        }
+        let value = parent.map(|(parent_ino, parent_gen)| {
+            xfs_rs::attr::ParentRec {
+                parent_ino,
+                parent_gen,
+            }
+            .to_bytes()
+        });
+        self.stage_attr_update(
+            batch,
             ino,
             location,
-            &inode,
-            Some(fork_image.as_slice()),
+            inode,
+            xfs_rs::attr::XFS_ATTR_PARENT,
+            name,
+            value.as_ref().map(|value| value.as_slice()),
+            parent.is_none(),
+        )
+    }
+
+    /// Stage a namespace-attribute update into an inode owned by the caller.
+    ///
+    /// Another update of the same inode may already be staged in the batch, so
+    /// the current image is read through it rather than from the device.
+    #[allow(clippy::too_many_arguments)]
+    fn stage_attr_update(
+        &mut self,
+        batch: &mut WriteBatch,
+        ino: u64,
+        location: InodeLocation,
+        inode: &mut Inode,
+        namespace: u8,
+        name: &[u8],
+        value: Option<&[u8]>,
+        missing_ok: bool,
+    ) -> FsResult<()> {
+        let raw_block = batch.read_buffer(
+            self.device.as_ref(),
+            location.block_offset,
+            self.superblock.block_size as usize,
+            self.filesystem_size,
         )?;
-        self.commit_batch(&mut batch)
+        let inode_end = location
+            .offset_in_block
+            .checked_add(location.inode_size)
+            .ok_or(FsError::ArithmeticOverflow)?;
+        let raw_inode = raw_block
+            .get(location.offset_in_block..inode_end)
+            .ok_or(FsError::Corrupted)?
+            .to_vec();
+        // Keep the in-memory CRC in step with the staged image: a previous
+        // update in this batch recalculated it in the buffer only.
+        if let Some(crc) = raw_inode.get(0x64..0x68) {
+            inode.core.crc = u32::from_le_bytes([crc[0], crc[1], crc[2], crc[3]]);
+        }
+        self.stage_xattr_inode(
+            batch, ino, location, inode, &raw_inode, namespace, name, value, missing_ok,
+        )
+    }
+
+    /// Stage an inode, maintaining its parent record for `name` when the
+    /// filesystem supports parent pointers.
+    fn stage_inode_with_parent_record(
+        &mut self,
+        batch: &mut WriteBatch,
+        ino: u64,
+        location: InodeLocation,
+        inode: &mut Inode,
+        name: &[u8],
+        parent: Option<(u64, u32)>,
+    ) -> FsResult<()> {
+        if !self.has_parent_pointers() {
+            return self.stage_inode(batch, ino, location, inode);
+        }
+        self.stage_parent_record(batch, ino, location, inode, name, parent)
     }
 
     fn data_fork_required_len(inode: &Inode) -> FsResult<usize> {
@@ -1383,6 +1546,7 @@ impl WriteContext<'_> {
         name: &[u8],
         mode: u32,
         symlink_target: Option<&[u8]>,
+        acl: Option<&[u8]>,
     ) -> FsResult<VfsFileInfo> {
         validate_name(name)?;
         let parent_location = self.inode_location(parent_ino)?;
@@ -1400,6 +1564,50 @@ impl WriteContext<'_> {
 
         let is_dir = mode & S_IFDIR as u32 != 0;
         let mut batch = WriteBatch::new();
+
+        // POSIX default-ACL inheritance: a parent's system.posix_acl_default
+        // masks the requested mode and becomes the child's access ACL; a new
+        // directory also inherits it as its own default ACL.
+        let mut parent_default_acl: Option<Vec<u8>> = None;
+        let mut inherited_access: Option<Vec<u8>> = None;
+        let mode = {
+            let parent_raw = batch.read_buffer(
+                self.device.as_ref(),
+                parent_location.block_offset,
+                self.superblock.block_size as usize,
+                self.filesystem_size,
+            )?;
+            let parent_end = parent_location
+                .offset_in_block
+                .checked_add(parent_location.inode_size)
+                .ok_or(FsError::ArithmeticOverflow)?;
+            let parent_bytes = parent_raw
+                .get(parent_location.offset_in_block..parent_end)
+                .ok_or(FsError::Corrupted)?;
+            // An unreadable attribute fork simply means nothing to inherit;
+            // it must not block creating the inode.
+            let parent_attrs = self
+                .read_attr_fork(&parent, parent_bytes, parent_location.inode_size)
+                .map(|(attrs, ..)| attrs)
+                .unwrap_or_default();
+            match parent_attrs.iter().find(|attr| {
+                attr.flags & xfs_rs::attr::XFS_ATTR_ROOT != 0 && attr.name == b"posix_acl_default"
+            }) {
+                Some(attr) => {
+                    parent_default_acl = Some(attr.value.clone());
+                    if acl.is_none() {
+                        let (derived, access) = crate::xattr::inherit_acl(&attr.value, mode)?;
+                        inherited_access = Some(access);
+                        derived
+                    } else {
+                        mode
+                    }
+                }
+                None => mode,
+            }
+        };
+        let effective_acl: Option<Vec<u8>> = acl.map(<[u8]>::to_vec).or(inherited_access);
+
         let ino = self
             .inode_allocator
             .allocate_inode(&mut self.allocator, is_dir)?;
@@ -1418,6 +1626,12 @@ impl WriteContext<'_> {
             i64::try_from(now.as_secs()).map_err(|_| FsError::InvalidArgument)?,
             now.subsec_nanos(),
         )?;
+        if self.superblock.features_incompat & xfs_rs::XFS_SB_FEAT_INCOMPAT_NREXT64 != 0 {
+            // XFS_DIFLAG2_NREXT64 plus the wide extent counters.
+            core.flags2 |= 1 << 4;
+            core.nrext64_nextents = Some(0);
+            core.nrext64_anextents = Some(0);
+        }
         core.gen = if let Ok(previous) = self.read_inode(ino, location) {
             previous.core.gen.wrapping_add(1)
         } else {
@@ -1467,7 +1681,7 @@ impl WriteContext<'_> {
             DataFork::Local(data) => data.len() as u64,
             _ => 0,
         };
-        let inode = Inode { core, data_fork };
+        let mut inode = Inode { core, data_fork };
         let file_type = if is_dir {
             DirFileType::Directory
         } else if symlink_target.is_some() {
@@ -1493,7 +1707,41 @@ impl WriteContext<'_> {
             true,
         )?;
         self.stage_inode(&mut batch, parent_ino, parent_location, &parent)?;
-        self.stage_inode(&mut batch, ino, location, &inode)?;
+        self.stage_inode_with_parent_record(
+            &mut batch,
+            ino,
+            location,
+            &mut inode,
+            name,
+            Some((parent_ino, parent.core.gen)),
+        )?;
+        if is_dir {
+            if let Some(default) = &parent_default_acl {
+                self.stage_attr_update(
+                    &mut batch,
+                    ino,
+                    location,
+                    &mut inode,
+                    xfs_rs::attr::XFS_ATTR_ROOT,
+                    b"posix_acl_default",
+                    Some(default),
+                    false,
+                )?;
+            }
+        }
+        if let Some(acl) = &effective_acl {
+            // Applied in the same transaction as the inode and its dirent.
+            self.stage_attr_update(
+                &mut batch,
+                ino,
+                location,
+                &mut inode,
+                xfs_rs::attr::XFS_ATTR_ROOT,
+                b"posix_acl_access",
+                Some(acl),
+                false,
+            )?;
+        }
         self.commit_batch(&mut batch)?;
         inode_to_file_info(
             ino,
@@ -1504,8 +1752,106 @@ impl WriteContext<'_> {
         )
     }
 
+    /// Replace an inode's permission bits and access ACL in one transaction.
+    pub fn set_acl(&mut self, ino: u64, mode: u32, acl: Option<&[u8]>) -> FsResult<()> {
+        let location = self.inode_location(ino)?;
+        let mut inode = self.read_inode(ino, location)?;
+        if !inode.core.is_file() && !inode.core.is_dir() {
+            return Err(FsError::InvalidArgument);
+        }
+        inode.core.mode = (inode.core.mode & 0o170000) | (mode as u16 & 0o7777);
+        let mut batch = WriteBatch::new();
+        self.stage_attr_update(
+            &mut batch,
+            ino,
+            location,
+            &mut inode,
+            xfs_rs::attr::XFS_ATTR_ROOT,
+            b"posix_acl_access",
+            acl,
+            acl.is_none(),
+        )?;
+        touch_inode(
+            &mut inode.core,
+            self.superblock.has_bigtime(),
+            false,
+            false,
+            true,
+        )?;
+        self.stage_inode(&mut batch, ino, location, &inode)?;
+        self.commit_batch(&mut batch)
+    }
+
+    /// Share `source_ino`'s data extents with `target_ino` (reflink).
+    ///
+    /// Restricted profile: the source must be a regular file without an
+    /// attribute fork and with a local or extent data fork, and every shared
+    /// extent must currently be untracked. The target inode and the REFCOUNBT
+    /// records are committed in the same transaction.
+    pub fn share_inode_data(&mut self, source_ino: u64, target_ino: u64) -> FsResult<()> {
+        let source_location = self.inode_location(source_ino)?;
+        let source = self.read_inode(source_ino, source_location)?;
+        if !source.core.is_file() || source.core.forkoff != 0 {
+            return Err(FsError::NotSupported);
+        }
+        let target_location = self.inode_location(target_ino)?;
+        let mut target = self.read_inode(target_ino, target_location)?;
+        if !target.core.is_file() || target.core.nlink == 0 {
+            return Err(FsError::InvalidArgument);
+        }
+
+        let mut batch = WriteBatch::new();
+        match &source.data_fork {
+            DataFork::Local(data) => {
+                target.data_fork = DataFork::Local(data.clone());
+                target.core.format = InodeFormat::Local;
+                target.core.size = data.len() as u64;
+                target.core.nextents = 0;
+                target.core.nblocks = 0;
+            }
+            DataFork::Extents(_) => {
+                let extents = self.collect_inode_extents(&source)?;
+                for extent in &extents {
+                    self.allocator
+                        .share_extent(extent.start_block, extent.block_count)?;
+                }
+                target.core.size = source.core.size;
+                self.rebuild_data_fork(
+                    target_ino,
+                    &mut target,
+                    extents,
+                    target_location.inode_size,
+                    &mut batch,
+                )?;
+            }
+            _ => return Err(FsError::NotSupported),
+        }
+        touch_inode(
+            &mut target.core,
+            self.superblock.has_bigtime(),
+            true,
+            true,
+            true,
+        )?;
+        self.stage_inode(&mut batch, target_ino, target_location, &target)?;
+        self.commit_batch(&mut batch)?;
+        Ok(())
+    }
+
     pub fn create_file(&mut self, parent: u64, name: &[u8], mode: u32) -> FsResult<VfsFileInfo> {
-        self.create_inode(parent, name, (mode & 0o7777) | S_IFREG as u32, None)
+        self.create_inode(parent, name, (mode & 0o7777) | S_IFREG as u32, None, None)
+    }
+
+    /// Create a regular file with an initial access ACL in the same
+    /// transaction.
+    pub fn create_file_with_acl(
+        &mut self,
+        parent: u64,
+        name: &[u8],
+        mode: u32,
+        acl: Option<&[u8]>,
+    ) -> FsResult<VfsFileInfo> {
+        self.create_inode(parent, name, (mode & 0o7777) | S_IFREG as u32, None, acl)
     }
 
     pub fn create_directory(
@@ -1514,7 +1860,18 @@ impl WriteContext<'_> {
         name: &[u8],
         mode: u32,
     ) -> FsResult<VfsFileInfo> {
-        self.create_inode(parent, name, (mode & 0o7777) | S_IFDIR as u32, None)
+        self.create_inode(parent, name, (mode & 0o7777) | S_IFDIR as u32, None, None)
+    }
+
+    /// Create a directory with an initial access ACL in the same transaction.
+    pub fn create_directory_with_acl(
+        &mut self,
+        parent: u64,
+        name: &[u8],
+        mode: u32,
+        acl: Option<&[u8]>,
+    ) -> FsResult<VfsFileInfo> {
+        self.create_inode(parent, name, (mode & 0o7777) | S_IFDIR as u32, None, acl)
     }
 
     pub fn create_symlink(
@@ -1531,6 +1888,7 @@ impl WriteContext<'_> {
             name,
             0o777 | S_IFLNK as u32,
             Some(target.as_bytes()),
+            None,
         )
     }
 
@@ -1592,7 +1950,14 @@ impl WriteContext<'_> {
             true,
             true,
         )?;
-        self.stage_inode(&mut batch, target_ino, target_location, &target)?;
+        self.stage_inode_with_parent_record(
+            &mut batch,
+            target_ino,
+            target_location,
+            &mut target,
+            name,
+            Some((parent_ino, parent.core.gen)),
+        )?;
         self.stage_inode(&mut batch, parent_ino, parent_location, &parent)?;
         self.commit_batch(&mut batch)?;
         inode_to_file_info(
@@ -1664,7 +2029,20 @@ impl WriteContext<'_> {
             true,
         )?;
         self.stage_inode(&mut batch, parent_ino, parent_location, &parent)?;
-        self.stage_inode(&mut batch, target_ino, target_location, &target)?;
+        if target.core.nlink == 0 {
+            // The inode is freed (or pinned as unlinked): it is no longer
+            // reachable by name, so there is no parent record left to keep.
+            self.stage_inode(&mut batch, target_ino, target_location, &target)?;
+        } else {
+            self.stage_inode_with_parent_record(
+                &mut batch,
+                target_ino,
+                target_location,
+                &mut target,
+                name,
+                None,
+            )?;
+        }
         self.commit_batch(&mut batch)?;
         inode_to_file_info(
             target_ino,
@@ -2030,13 +2408,49 @@ impl WriteContext<'_> {
         if old_parent != new_parent {
             touch_inode(&mut new_parent_inode.core, bigtime, false, true, true)?;
         }
-        self.stage_inode(&mut batch, source.inode, source_location, &source_inode)?;
-        self.stage_inode(
-            &mut batch,
-            destination.inode,
-            destination_location,
-            &destination_inode,
-        )?;
+        if self.has_parent_pointers() {
+            // Each inode moves to the other entry's parent and name.
+            self.stage_parent_record(
+                &mut batch,
+                source.inode,
+                source_location,
+                &mut source_inode,
+                old_name,
+                None,
+            )?;
+            self.stage_parent_record(
+                &mut batch,
+                source.inode,
+                source_location,
+                &mut source_inode,
+                new_name,
+                Some((new_parent, new_parent_inode.core.gen)),
+            )?;
+            self.stage_parent_record(
+                &mut batch,
+                destination.inode,
+                destination_location,
+                &mut destination_inode,
+                new_name,
+                None,
+            )?;
+            self.stage_parent_record(
+                &mut batch,
+                destination.inode,
+                destination_location,
+                &mut destination_inode,
+                old_name,
+                Some((old_parent, old_parent_inode.core.gen)),
+            )?;
+        } else {
+            self.stage_inode(&mut batch, source.inode, source_location, &source_inode)?;
+            self.stage_inode(
+                &mut batch,
+                destination.inode,
+                destination_location,
+                &destination_inode,
+            )?;
+        }
         self.stage_inode(&mut batch, old_parent, old_location, &old_parent_inode)?;
         if old_parent != new_parent {
             self.stage_inode(&mut batch, new_parent, new_location, &new_parent_inode)?;
@@ -2165,12 +2579,23 @@ impl WriteContext<'_> {
                 false,
                 true,
             )?;
-            self.stage_inode(
-                &mut batch,
-                *destination_ino,
-                *destination_location,
-                destination_inode,
-            )?;
+            if self.has_parent_pointers() {
+                self.stage_parent_record(
+                    &mut batch,
+                    *destination_ino,
+                    *destination_location,
+                    destination_inode,
+                    new_name,
+                    None,
+                )?;
+            } else {
+                self.stage_inode(
+                    &mut batch,
+                    *destination_ino,
+                    *destination_location,
+                    destination_inode,
+                )?;
+            }
         }
 
         let new_entry = NewDirEntry::new(new_name, source.inode, source.file_type);
@@ -2218,7 +2643,26 @@ impl WriteContext<'_> {
             true,
         )?;
         self.stage_inode(&mut batch, old_parent, old_location, &old_parent_inode)?;
-        self.stage_inode(&mut batch, source.inode, target_location, &target)?;
+        if self.has_parent_pointers() {
+            self.stage_parent_record(
+                &mut batch,
+                source.inode,
+                target_location,
+                &mut target,
+                old_name,
+                None,
+            )?;
+            self.stage_parent_record(
+                &mut batch,
+                source.inode,
+                target_location,
+                &mut target,
+                new_name,
+                Some((new_parent, new_parent_inode.core.gen)),
+            )?;
+        } else {
+            self.stage_inode(&mut batch, source.inode, target_location, &target)?;
+        }
         if old_parent != new_parent {
             touch_inode(
                 &mut new_parent_inode.core,
@@ -2836,6 +3280,53 @@ impl WriteContext<'_> {
         block
             .checked_mul(u64::from(self.superblock.block_size))
             .and_then(|bytes| bytes.checked_div(u64::from(self.superblock.sector_size)))
+            .ok_or(FsError::ArithmeticOverflow)
+    }
+
+    /// Give `file_block`'s extent a private copy and drop its shared
+    /// reference. Returns the disk block that now backs `file_block`.
+    ///
+    /// The whole extent is copied so the file never references a half-shared
+    /// extent; the restricted REFCOUNBT profile requires the record to cover
+    /// the extent exactly, otherwise the operation fails closed.
+    fn cow_copy_extent(
+        &mut self,
+        ino: u64,
+        file_block: u64,
+        extents: &mut [Extent],
+    ) -> FsResult<u64> {
+        let index = extents
+            .iter()
+            .position(|extent| extent.contains_file_block(file_block))
+            .ok_or(FsError::Corrupted)?;
+        let extent = extents[index];
+        if extent.is_unwritten {
+            // Copying unwritten blocks would expose stale disk bytes as data.
+            return Err(FsError::NotSupported);
+        }
+        let allocation = self.allocator.allocate_blocks(
+            extent.block_count,
+            ExtentOwner::new(ino, extent.file_offset),
+        )?;
+        let new_start = allocation.to_absolute_block(self.superblock.ag_blocks)?;
+        for offset in 0..u64::from(extent.block_count) {
+            let source = extent
+                .start_block
+                .checked_add(offset)
+                .ok_or(FsError::ArithmeticOverflow)?;
+            let destination = new_start
+                .checked_add(offset)
+                .ok_or(FsError::ArithmeticOverflow)?;
+            let raw = self.read_block(source)?;
+            self.write_data_block(destination, &raw)?;
+        }
+        self.allocator
+            .unshare_extent(extent.start_block, extent.block_count)?;
+        extents[index].start_block = new_start;
+        extents[index].is_unwritten = false;
+        let inside = file_block - extents[index].file_offset;
+        new_start
+            .checked_add(inside)
             .ok_or(FsError::ArithmeticOverflow)
     }
 

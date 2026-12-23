@@ -193,7 +193,8 @@ impl Superblock {
         | XFS_SB_FEAT_INCOMPAT_SPINODES
         | XFS_SB_FEAT_INCOMPAT_META_UUID
         | XFS_SB_FEAT_INCOMPAT_BIGTIME
-        | XFS_SB_FEAT_INCOMPAT_NREXT64;
+        | XFS_SB_FEAT_INCOMPAT_NREXT64
+        | XFS_SB_FEAT_INCOMPAT_PARENT;
     /// Read-only compatible features implemented for read-only parsing.
     pub const READ_ONLY_RO_COMPAT_FEATURES: u32 = XFS_SB_FEAT_RO_COMPAT_FINOBT
         | XFS_SB_FEAT_RO_COMPAT_REFLINK
@@ -204,7 +205,9 @@ impl Superblock {
     pub const WRITABLE_INCOMPAT_FEATURES: u32 = XFS_SB_FEAT_INCOMPAT_FTYPE
         | XFS_SB_FEAT_INCOMPAT_SPINODES
         | XFS_SB_FEAT_INCOMPAT_META_UUID
-        | XFS_SB_FEAT_INCOMPAT_BIGTIME;
+        | XFS_SB_FEAT_INCOMPAT_BIGTIME
+        | XFS_SB_FEAT_INCOMPAT_PARENT
+        | XFS_SB_FEAT_INCOMPAT_NREXT64;
     /// Read-only compatible features implemented by the writable VFS.
     ///
     /// REFLINK is accepted because REFCOUNBT is parsed and preserved and every
@@ -213,7 +216,7 @@ impl Superblock {
     /// decoded, the writer does not implement every inode-tree shape change
     /// needed to maintain them safely.
     pub const WRITABLE_RO_COMPAT_FEATURES: u32 =
-        XFS_SB_FEAT_RO_COMPAT_FINOBT | XFS_SB_FEAT_RO_COMPAT_REFLINK;
+        XFS_SB_FEAT_RO_COMPAT_FINOBT | XFS_SB_FEAT_RO_COMPAT_REFLINK | XFS_SB_FEAT_RO_COMPAT_RMAPBT;
 
     /// Parses a superblock from a byte buffer.
     ///
@@ -990,7 +993,9 @@ mod tests {
             let sb = Superblock::parse(&buf).unwrap();
             let read_only_supported = matches!(
                 feature,
-                XFS_SB_FEAT_INCOMPAT_BIGTIME | XFS_SB_FEAT_INCOMPAT_NREXT64
+                XFS_SB_FEAT_INCOMPAT_BIGTIME
+                    | XFS_SB_FEAT_INCOMPAT_NREXT64
+                    | XFS_SB_FEAT_INCOMPAT_PARENT
             );
             assert_eq!(
                 sb.validate_feature_support(true).is_ok(),
@@ -998,7 +1003,12 @@ mod tests {
             );
             assert_eq!(
                 sb.validate_feature_support(false).is_ok(),
-                feature == XFS_SB_FEAT_INCOMPAT_BIGTIME
+                matches!(
+                    feature,
+                    XFS_SB_FEAT_INCOMPAT_BIGTIME
+                        | XFS_SB_FEAT_INCOMPAT_PARENT
+                        | XFS_SB_FEAT_INCOMPAT_NREXT64
+                )
             );
         }
 
@@ -1016,7 +1026,9 @@ mod tests {
                 sb.validate_feature_support(false).is_ok(),
                 matches!(
                     feature,
-                    XFS_SB_FEAT_RO_COMPAT_FINOBT | XFS_SB_FEAT_RO_COMPAT_REFLINK
+                    XFS_SB_FEAT_RO_COMPAT_FINOBT
+                        | XFS_SB_FEAT_RO_COMPAT_REFLINK
+                        | XFS_SB_FEAT_RO_COMPAT_RMAPBT
                 )
             );
         }

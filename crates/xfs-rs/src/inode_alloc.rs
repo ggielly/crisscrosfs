@@ -58,7 +58,9 @@ impl InodeBtreeRec {
     }
 
     fn bit_for_index(index: u32) -> Option<u64> {
-        (index < XFS_INODES_PER_CHUNK).then(|| 1u64 << (63 - index))
+        // XFS bitmaps are LSB-first: bit i describes inode start_ino + i
+        // (XFS_INOBT_MASK in the kernel).
+        (index < XFS_INODES_PER_CHUNK).then(|| 1u64 << index)
     }
 
     /// Check if a specific inode in the chunk is free.
@@ -71,7 +73,7 @@ impl InodeBtreeRec {
         if self.free_count == 0 || self.free_bitmap == 0 {
             return None;
         }
-        let index = self.free_bitmap.leading_zeros();
+        let index = self.free_bitmap.trailing_zeros();
         self.start_ino.checked_add(index)
     }
 
@@ -158,15 +160,17 @@ impl SparseInodeBtreeRec {
         let mut holes = 0u64;
         for bit in 0..16 {
             if self.holemask & (1 << bit) != 0 {
+                // Holemask bit b covers the four inodes starting at b * 4,
+                // counted from the LSB (xfs_inobt_irec_to_allocmask).
                 holes |= ((1u64 << Self::INODES_PER_HOLEMASK_BIT) - 1)
-                    << (60 - bit * Self::INODES_PER_HOLEMASK_BIT);
+                    << (bit * Self::INODES_PER_HOLEMASK_BIT);
             }
         }
         holes
     }
 
     fn bit_for_index(index: u32) -> Option<u64> {
-        (index < 64).then(|| 1u64 << (63 - index))
+        (index < 64).then(|| 1u64 << index)
     }
 
     pub fn first_free_inode(&self) -> Option<u32> {
@@ -174,7 +178,7 @@ impl SparseInodeBtreeRec {
         if self.free_count == 0 || available == 0 {
             return None;
         }
-        let index = available.leading_zeros();
+        let index = available.trailing_zeros();
         self.start_ino.checked_add(index)
     }
 
@@ -713,9 +717,12 @@ mod tests {
         let rec = InodeBtreeRec::parse(&buf).unwrap();
         assert_eq!(rec.start_ino, 100);
         assert_eq!(rec.free_count, 5);
-        assert!(rec.is_inode_free(59));
-        assert!(rec.is_inode_free(63));
-        assert!(!rec.is_inode_free(58));
+        // LSB-first: 0x1F marks inodes 100..=104 free.
+        for index in 0..5 {
+            assert!(rec.is_inode_free(index));
+        }
+        assert!(!rec.is_inode_free(5));
+        assert!(!rec.is_inode_free(63));
     }
 
     #[test]

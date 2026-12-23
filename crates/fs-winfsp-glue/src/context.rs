@@ -32,7 +32,9 @@ use winfsp::{
         FileInfo,
         FileSecurity,
         FileSystemContext,
+        ModificationDescriptor,
         OpenFileInfo,
+        StreamInfo,
         VolumeInfo,
         WideNameInfo,
     },
@@ -442,6 +444,8 @@ pub struct VfsFileHandle {
     pub inode: u64,
     /// Is this a directory?
     pub is_directory: bool,
+    /// Alternate data stream this handle refers to (`user.<stream>`), if any.
+    pub stream: Option<String>,
     /// Directory buffer for enumeration (only used for directories).
     pub dir_buffer: DirBuffer,
     /// Parent inode and name captured at open/create and updated by rename.
@@ -455,6 +459,7 @@ impl VfsFileHandle {
         Self {
             inode,
             is_directory,
+            stream: None,
             dir_buffer: DirBuffer::new(),
             identity: Mutex::new(None),
         }
@@ -465,6 +470,12 @@ impl VfsFileHandle {
             identity: Mutex::new(Some((parent, name))),
             ..Self::new(inode, is_directory)
         }
+    }
+
+    /// Mark this handle as an alternate data stream of its inode.
+    pub fn with_stream(mut self, stream: Option<String>) -> Self {
+        self.stream = stream;
+        self
     }
 }
 
@@ -565,6 +576,19 @@ impl VfsContext {
             .is_ok_and(|info| info.ino == ino)
     }
 
+    /// Metadata of a stream: the base inode's info with the stream's size.
+    fn stream_file_info(
+        &self,
+        ino: u64,
+        stream: &str,
+    ) -> winfsp::Result<fs_abstraction::VfsFileInfo> {
+        let mut info = self.fs.stat(ino).map_err(|e| self.map_error(e))?;
+        info.size =
+            crate::streams::stream_size(&*self.fs, ino, stream).map_err(|e| self.map_error(e))?;
+        info.blocks = info.size.div_ceil(512);
+        Ok(info)
+    }
+
     /// Copy a self-relative security descriptor into the WinFsp buffer (if
     /// provided) and return its length.
     fn copy_security_descriptor(
@@ -636,9 +660,13 @@ impl FileSystemContext for VfsContext {
             return Ok(security);
         }
 
+        // A stream (`file.txt:stream`) shares the base file's security.
+        let name = file_name.to_string_lossy();
+        let (base_name, _) = crate::streams::split_stream_name(&name);
+        let base_wide: Vec<u16> = base_name.encode_utf16().collect();
         let ino = self
             .fs
-            .resolve_path_wide(file_name.as_slice())
+            .resolve_path_wide(&base_wide)
             .map_err(|e| self.map_error(e))?;
         let info = self.fs.stat(ino).map_err(|e| self.map_error(e))?;
         let sd = self.acl_mapper.security_descriptor(&info);
@@ -661,24 +689,45 @@ impl FileSystemContext for VfsContext {
     ) -> winfsp::Result<Self::FileContext> {
         let name = file_name.to_string_lossy();
         debug!("open: '{}', options=0x{:X}", name, create_options);
-        let entry_name = file_name_wide(file_name.as_slice());
+        let (base_name, stream) = crate::streams::split_stream_name(&name);
+        let base_name = base_name.to_string();
+        let stream = stream.map(str::to_string);
+        let entry_name = if stream.is_some() {
+            base_name.clone()
+        } else {
+            file_name_wide(file_name.as_slice())
+        };
         let parent_ino = self
             .fs
             .resolve_path_wide(parent_path_wide(file_name.as_slice()))
             .map_err(|e| self.map_error(e))?;
-        match self.fs.resolve_path_wide(file_name.as_slice()) {
+        let base_wide: Vec<u16> = base_name.encode_utf16().collect();
+        match self.fs.resolve_path_wide(&base_wide) {
             Ok(ino) => {
-                debug!("open resolved '{}' to ino {}", name, ino);
+                debug!("open resolved '{}' to ino {}", base_name, ino);
                 match self.fs.stat(ino) {
                     Ok(info) => {
+                        let info = match &stream {
+                            Some(stream) => {
+                                // Opening a stream that does not exist is a
+                                // plain not-found, not an implicit create.
+                                crate::streams::stream_size(&*self.fs, ino, stream)
+                                    .map_err(|e| self.map_error(e))?;
+                                self.stream_file_info(ino, stream)?
+                            }
+                            None => info,
+                        };
                         self.fill_file_info(&info, file_info.as_mut())?;
                         self.fs.pin_inode(ino).map_err(|e| self.map_error(e))?;
-                        Ok(VfsFileHandle::with_identity(
-                            ino,
-                            info.is_dir(),
-                            parent_ino,
-                            entry_name,
-                        ))
+                        Ok(
+                            VfsFileHandle::with_identity(
+                                ino,
+                                info.is_dir(),
+                                parent_ino,
+                                entry_name,
+                            )
+                            .with_stream(stream),
+                        )
                     }
                     Err(e) => {
                         error!("open stat failed for ino {}: {:?}", ino, e);
@@ -694,6 +743,10 @@ impl FileSystemContext for VfsContext {
     }
 
     fn close(&self, context: Self::FileContext) {
+        if context.stream.is_some() {
+            self.fs.unpin_inode(context.inode);
+            return;
+        }
         // Writable backends may retain delalloc data until flush_file. Close
         // cannot return an error to WinFsp, so surface durability failures in
         // logs before releasing the inode pin. A delete-on-close unlink may
@@ -719,11 +772,50 @@ impl FileSystemContext for VfsContext {
         self.copy_security_descriptor(&sd, security_descriptor)
     }
 
+    fn set_security(
+        &self,
+        context: &Self::FileContext,
+        security_information: u32,
+        modification_descriptor: ModificationDescriptor,
+    ) -> winfsp::Result<()> {
+        self.reject_if_read_only()?;
+        // Only the DACL is translated; owner/group identity changes are not
+        // representable through the VFS.
+        const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+        if security_information & DACL_SECURITY_INFORMATION == 0 {
+            return Ok(());
+        }
+        let pointer = modification_descriptor.as_mut_ptr();
+        if pointer.is_null() {
+            return Ok(());
+        }
+        let slice = unsafe { std::slice::from_raw_parts(pointer as *const std::ffi::c_void, 0) };
+        let Some(descriptor) = (unsafe { crate::security::copy_security_descriptor(Some(slice)) })
+        else {
+            return Ok(());
+        };
+        if !crate::security::has_dacl(&descriptor) {
+            return Ok(());
+        }
+        let posix = self
+            .acl_mapper
+            .descriptor_to_posix(&descriptor, context.is_directory)
+            .map_err(|e| self.map_error(e))?;
+        // One VFS transaction updates the mode and the access ACL together.
+        self.fs
+            .set_acl(context.inode, posix.mode, posix.access_acl.as_deref())
+            .map_err(|e| self.map_error(e))
+    }
+
     fn get_file_info(
         &self,
         context: &Self::FileContext,
         file_info: &mut FileInfo,
     ) -> winfsp::Result<()> {
+        if let Some(stream) = &context.stream {
+            let info = self.stream_file_info(context.inode, stream)?;
+            return self.fill_file_info(&info, file_info);
+        }
         match self.fs.stat(context.inode) {
             Ok(info) => {
                 self.fill_file_info(&info, file_info)?;
@@ -739,6 +831,10 @@ impl FileSystemContext for VfsContext {
         buffer: &mut [u8],
         offset: u64,
     ) -> winfsp::Result<u32> {
+        if let Some(stream) = &context.stream {
+            return crate::streams::read_stream(&*self.fs, context.inode, stream, offset, buffer)
+                .map_err(|e| self.map_error(e));
+        }
         // WinFsp reports EOF as SUCCESS with zero bytes transferred. Some VFS
         // backends instead return FsError::EndOfFile; normalize that here.
         read_byte_count(self.fs.read(context.inode, offset, buffer), buffer.len())
@@ -755,6 +851,20 @@ impl FileSystemContext for VfsContext {
         file_info: &mut FileInfo,
     ) -> winfsp::Result<u32> {
         self.reject_if_read_only()?;
+        if let Some(stream) = &context.stream {
+            let offset = if write_to_eof {
+                crate::streams::stream_size(&*self.fs, context.inode, stream)
+                    .map_err(|e| self.map_error(e))?
+            } else {
+                offset
+            };
+            let written =
+                crate::streams::write_stream(&*self.fs, context.inode, stream, offset, buffer)
+                    .map_err(|e| self.map_error(e))?;
+            let info = self.stream_file_info(context.inode, stream)?;
+            self.fill_file_info(&info, file_info)?;
+            return Ok(written);
+        }
         let result = if write_to_eof {
             // Append must select the offset and write under one backend lock;
             // stat(size) followed by write(offset) loses concurrent appends.
@@ -783,7 +893,7 @@ impl FileSystemContext for VfsContext {
         create_options: u32,
         _granted_access: winfsp_sys::FILE_ACCESS_RIGHTS,
         _file_attributes: winfsp_sys::FILE_FLAGS_AND_ATTRIBUTES,
-        _security_descriptor: Option<&[std::ffi::c_void]>,
+        security_descriptor: Option<&[std::ffi::c_void]>,
         _allocation_size: u64,
         _extra_buffer: Option<&[u8]>,
         _extra_buffer_is_reparse_point: bool,
@@ -802,6 +912,32 @@ impl FileSystemContext for VfsContext {
                 self.map_error(e)
             })?;
 
+        let (base_name, stream) = crate::streams::split_stream_name(&name);
+        if let Some(stream) = stream {
+            // A named stream lives in the base file's xattrs; creating it
+            // never creates the base file itself.
+            let stream = stream.to_string();
+            let base_wide: Vec<u16> = base_name.encode_utf16().collect();
+            let ino = self
+                .fs
+                .resolve_path_wide(&base_wide)
+                .map_err(|e| self.map_error(e))?;
+            let base_info = self.fs.stat(ino).map_err(|e| self.map_error(e))?;
+            if base_info.is_dir() {
+                return Err(self.map_error(FsError::InvalidArgument));
+            }
+            crate::streams::create_stream(&*self.fs, ino, &stream, false)
+                .map_err(|e| self.map_error(e))?;
+            let info = self.stream_file_info(ino, &stream)?;
+            self.fill_file_info(&info, file_info.as_mut())?;
+            self.fs.pin_inode(ino).map_err(|e| self.map_error(e))?;
+            let base_entry = base_name.to_string();
+            return Ok(
+                VfsFileHandle::with_identity(ino, false, parent_ino, base_entry)
+                    .with_stream(Some(stream)),
+            );
+        }
+
         let is_dir = (create_options & 0x00000001) != 0; // FILE_DIRECTORY_FILE
         debug!(
             "creating {} '{}' in parent {}",
@@ -810,10 +946,32 @@ impl FileSystemContext for VfsContext {
             parent_ino
         );
 
+        // The caller's DACL becomes the POSIX mode and access ACL. A
+        // descriptor that cannot be represented fails the create rather than
+        // silently widening access to the defaults.
+        let (mode, acl) =
+            match unsafe { crate::security::copy_security_descriptor(security_descriptor) } {
+                Some(descriptor) => {
+                    let posix = self
+                        .acl_mapper
+                        .descriptor_to_posix(&descriptor, is_dir)
+                        .map_err(|e| {
+                            error!(
+                                "create: unusable security descriptor for '{}': {:?}",
+                                name, e
+                            );
+                            self.map_error(e)
+                        })?;
+                    (posix.mode, posix.access_acl)
+                }
+                None => (if is_dir { 0o755 } else { 0o644 }, None),
+            };
         let result = if is_dir {
-            self.fs.create_directory(parent_ino, &entry_name, 0o755)
+            self.fs
+                .create_directory_with_acl(parent_ino, &entry_name, mode, acl.as_deref())
         } else {
-            self.fs.create_file(parent_ino, &entry_name, 0o644)
+            self.fs
+                .create_file_with_acl(parent_ino, &entry_name, mode, acl.as_deref())
         };
 
         match result {
@@ -845,6 +1003,12 @@ impl FileSystemContext for VfsContext {
         file_info: &mut FileInfo,
     ) -> winfsp::Result<()> {
         self.reject_if_read_only()?;
+        if let Some(stream) = &context.stream {
+            crate::streams::set_stream_size(&*self.fs, context.inode, stream, 0)
+                .map_err(|e| self.map_error(e))?;
+            let info = self.stream_file_info(context.inode, stream)?;
+            return self.fill_file_info(&info, file_info);
+        }
         self.fs
             .set_size(context.inode, 0)
             .map_err(|e| self.map_error(e))?;
@@ -860,6 +1024,11 @@ impl FileSystemContext for VfsContext {
         replace_if_exists: bool,
     ) -> winfsp::Result<()> {
         self.reject_if_read_only()?;
+        if context.stream.is_some() {
+            // Renaming `file:stream` would have to move the xattr, not the
+            // base file; not implemented.
+            return Err(self.map_error(FsError::NotSupported));
+        }
         let new_name = file_name_wide(new_file_name.as_slice());
         let new_parent = self
             .fs
@@ -996,6 +1165,24 @@ impl FileSystemContext for VfsContext {
         // Handle pending delete on close
         const FSP_CLEANUP_DELETE: u32 = 0x01;
 
+        if context.stream.is_some() {
+            if (flags & FSP_CLEANUP_DELETE) != 0 && !self.read_only {
+                if let Some(stream) = &context.stream {
+                    if let Err(error) =
+                        crate::streams::remove_stream(&*self.fs, context.inode, stream)
+                    {
+                        error!(
+                            inode = context.inode,
+                            stream = %stream,
+                            %error,
+                            "cleanup could not remove the stream"
+                        );
+                    }
+                }
+            }
+            return;
+        }
+
         if (flags & FSP_CLEANUP_DELETE) != 0 && !self.read_only {
             // Unlink is deliberately before close/flush_file: deleting an open
             // file is allowed to discard its pending delalloc writes. Ordinary
@@ -1045,6 +1232,12 @@ impl FileSystemContext for VfsContext {
         file_info: &mut FileInfo,
     ) -> winfsp::Result<()> {
         if let Some(context) = context {
+            if let Some(stream) = &context.stream {
+                // Stream writes go straight to the xattr, already durable
+                // after their transaction.
+                let info = self.stream_file_info(context.inode, stream)?;
+                return self.fill_file_info(&info, file_info);
+            }
             self.fs
                 .flush_file(context.inode)
                 .map_err(|e| self.map_error(e))?;
@@ -1054,6 +1247,34 @@ impl FileSystemContext for VfsContext {
             self.fs.sync().map_err(|e| self.map_error(e))?;
         }
         Ok(())
+    }
+
+    fn get_stream_info(
+        &self,
+        context: &Self::FileContext,
+        buffer: &mut [u8],
+    ) -> winfsp::Result<u32> {
+        let streams = crate::streams::list_streams(&*self.fs, context.inode)
+            .map_err(|e| self.map_error(e))?;
+        let mut cursor = 0u32;
+        for stream in &streams {
+            let size = crate::streams::stream_size(&*self.fs, context.inode, stream)
+                .map_err(|e| self.map_error(e))?;
+            let mut entry = StreamInfo::<255>::new();
+            entry
+                .set_name(std::ffi::OsStr::new(&format!(":{stream}")))
+                .map_err(|_| self.map_error(FsError::InvalidArgument))?;
+            entry.stream_size = size;
+            entry.stream_alloc_size = size.div_ceil(4096) * 4096;
+            if !entry.append_to_buffer(buffer, &mut cursor) {
+                // STATUS_BUFFER_OVERFLOW: the caller retries with more space.
+                return Err(FspError::NTSTATUS(0x8000_0005u32 as i32));
+            }
+        }
+        if !streams.is_empty() && !StreamInfo::<255>::finalize_buffer(buffer, &mut cursor) {
+            return Err(FspError::NTSTATUS(0x8000_0005u32 as i32));
+        }
+        Ok(cursor)
     }
 
     fn get_volume_info(&self, out_volume_info: &mut VolumeInfo) -> winfsp::Result<()> {
@@ -1111,6 +1332,12 @@ impl FileSystemContext for VfsContext {
         file_info: &mut FileInfo,
     ) -> winfsp::Result<()> {
         self.reject_if_read_only()?;
+        if let Some(stream) = &context.stream {
+            crate::streams::set_stream_size(&*self.fs, context.inode, stream, new_size)
+                .map_err(|e| self.map_error(e))?;
+            let info = self.stream_file_info(context.inode, stream)?;
+            return self.fill_file_info(&info, file_info);
+        }
         self.fs
             .set_size(context.inode, new_size)
             .map_err(|e| self.map_error(e))?;

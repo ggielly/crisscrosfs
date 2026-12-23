@@ -47,10 +47,155 @@ struct PositionedRecord {
     raw: Vec<u8>,
 }
 
+/// One decoded item inside a log record, for `journal` diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JournalItem {
+    /// A metadata buffer image.
+    Buffer {
+        /// Absolute device address in 512-byte basic blocks.
+        block: u64,
+        bytes: usize,
+        /// Buffer type name (`xfs_blft`).
+        kind: String,
+        /// Whether `XFS_BLF_INODE_BUF` is set.
+        inode_buffer: bool,
+        /// Dirty chunk count; zero means the complete buffer.
+        dirty_chunks: usize,
+    },
+    /// An inode image.
+    Inode {
+        ino: u64,
+        block: u64,
+        fields: u32,
+        bytes: u32,
+    },
+}
+
+impl JournalItem {
+    fn describe(&self) -> String {
+        match self {
+            Self::Buffer {
+                block,
+                bytes,
+                kind,
+                inode_buffer,
+                dirty_chunks,
+            } => format!(
+                "buffer block {block} bytes {bytes} type {kind}{}{}",
+                if *inode_buffer { " inode-buffer" } else { "" },
+                if *dirty_chunks == 0 {
+                    String::new()
+                } else {
+                    format!(" dirty-chunks {dirty_chunks}")
+                },
+            ),
+            Self::Inode {
+                ino,
+                block,
+                fields,
+                bytes,
+            } => format!("inode ino {ino} block {block} fields {fields:#x} bytes {bytes}"),
+        }
+    }
+}
+
+/// One record of the internal log.
+#[derive(Debug, Clone)]
+pub struct JournalRecord {
+    /// 512-byte basic block where the record starts.
+    pub block: u32,
+    pub cycle: u32,
+    pub lsn: u64,
+    pub tail_lsn: u64,
+    pub previous_block: u32,
+    /// Payload length in bytes (`h_len`).
+    pub payload_bytes: u32,
+    pub num_logops: u32,
+    /// Transaction IDs completed by this record.
+    pub transaction_ids: Vec<u32>,
+    /// This record ends with a clean-unmount transaction.
+    pub unmount: bool,
+    pub items: Vec<JournalItem>,
+    /// Transaction still incomplete after this record, if any.
+    pub pending_transaction: Option<u32>,
+    /// Decoding problem for this record, if any.
+    pub error: Option<String>,
+}
+
+impl JournalRecord {
+    fn describe(&self) -> String {
+        let mut text = format!(
+            "record block {} cycle {} lsn {:#x} len {} numops {} prev {}",
+            self.block,
+            self.cycle,
+            self.lsn,
+            self.payload_bytes,
+            self.num_logops,
+            self.previous_block,
+        );
+        if self.unmount {
+            text.push_str(" unmount");
+        }
+        if !self.transaction_ids.is_empty() {
+            text.push_str(&format!(" tid {:?}", self.transaction_ids));
+        }
+        if let Some(tid) = self.pending_transaction {
+            text.push_str(&format!(" pending-tid {tid}"));
+        }
+        if let Some(error) = &self.error {
+            text.push_str(&format!(" decode-error {error}"));
+        }
+        for item in &self.items {
+            text.push_str("\n  ");
+            text.push_str(&item.describe());
+        }
+        text
+    }
+}
+
+/// Read-only scan of the internal log; nothing is replayed.
+#[derive(Debug, Clone, Default)]
+pub struct JournalDump {
+    pub records: Vec<JournalRecord>,
+    /// Basic block after the newest record (the log head).
+    pub head: u32,
+    /// Cycle of the newest record.
+    pub head_cycle: u32,
+    /// Whether committed transactions are not covered by a clean unmount.
+    pub needs_replay: bool,
+}
+
+impl JournalDump {
+    /// Human-readable multi-line report.
+    pub fn describe(&self) -> String {
+        let mut text = if self.records.is_empty() {
+            "internal log: no records (clean)".to_string()
+        } else {
+            format!(
+                "internal log: {} record(s), head cycle {} block {}, needs replay: {}",
+                self.records.len(),
+                self.head_cycle,
+                self.head,
+                if self.needs_replay { "yes" } else { "no" },
+            )
+        };
+        for record in &self.records {
+            text.push('\n');
+            text.push_str(&record.describe());
+        }
+        text
+    }
+}
+
 /// Manages the single internal XFS log.
-#[allow(dead_code)]
+#[expect(dead_code, reason = "diagnostic and test helpers share this type")]
 pub(crate) struct Journal {
+    /// Data device: where replayed metadata is applied.
     device: Arc<dyn BlockDevice>,
+    /// Device that holds the log (the data device for an internal log).
+    log_device: Arc<dyn BlockDevice>,
+    /// Size of `log_device` in bytes, used to bound log I/O.
+    log_device_size: u64,
     superblock: Superblock,
     filesystem_size: u64,
     log_start_bytes: u64,
@@ -69,7 +214,23 @@ pub(crate) struct Journal {
 
 impl Journal {
     pub(crate) fn new(device: Arc<dyn BlockDevice>, superblock: Superblock) -> FsResult<Self> {
-        if superblock.log_start == 0 || superblock.log_blocks == 0 {
+        Self::new_with_log(device.clone(), device, superblock)
+    }
+
+    /// Open a journal whose log lives on `log_device` (external log).
+    ///
+    /// `superblock.log_start == 0` selects the external log: the whole log
+    /// device is the log. Otherwise the log is a region of the data device and
+    /// `log_device` must be that same device.
+    pub(crate) fn new_with_log(
+        device: Arc<dyn BlockDevice>,
+        log_device: Arc<dyn BlockDevice>,
+        superblock: Superblock,
+    ) -> FsResult<Self> {
+        if superblock.log_blocks == 0 {
+            return Err(FsError::NotSupported);
+        }
+        if superblock.log_start == 0 && Arc::ptr_eq(&device, &log_device) {
             return Err(FsError::NotSupported);
         }
         // XFS v4 filesystems may still use the original log format. This
@@ -78,17 +239,30 @@ impl Journal {
             return Err(FsError::NotSupported);
         }
         let filesystem_size = superblock.size_bytes()?;
-        let log_start_bytes = superblock
-            .log_start
-            .checked_mul(u64::from(superblock.block_size))
-            .ok_or(FsError::ArithmeticOverflow)?;
+        let log_device_size = log_device.size();
+        let log_start_bytes = if superblock.log_start == 0 {
+            // External log: the log device holds the log from byte 0.
+            0
+        } else {
+            superblock
+                .log_start
+                .checked_mul(u64::from(superblock.block_size))
+                .ok_or(FsError::ArithmeticOverflow)?
+        };
         let log_size_bytes = u64::from(superblock.log_blocks)
             .checked_mul(u64::from(superblock.block_size))
             .ok_or(FsError::ArithmeticOverflow)?;
         let log_end = log_start_bytes
             .checked_add(log_size_bytes)
             .ok_or(FsError::ArithmeticOverflow)?;
-        if log_end > filesystem_size || log_size_bytes < 2 * BASIC_BLOCK_SIZE {
+        // An internal log must stay inside the data device; an external log
+        // is bounded by its own device.
+        let log_limit = if superblock.log_start == 0 {
+            log_device_size
+        } else {
+            filesystem_size.min(log_device_size)
+        };
+        if log_end > log_limit || log_size_bytes < 2 * BASIC_BLOCK_SIZE {
             return Err(FsError::Corrupted);
         }
         let log_basic_blocks = u32::try_from(log_size_bytes / BASIC_BLOCK_SIZE)
@@ -96,6 +270,8 @@ impl Journal {
 
         Ok(Self {
             device,
+            log_device,
+            log_device_size,
             superblock,
             filesystem_size,
             log_start_bytes,
@@ -128,7 +304,9 @@ impl Journal {
     pub(crate) fn recover(&mut self) -> FsResult<()> {
         let records = self.scan()?;
         let Some(last) = records.last() else {
-            return Err(FsError::Corrupted);
+            // A freshly formatted log is zeroed and holds no records:
+            // nothing to replay, and the next record starts at block 0.
+            return Ok(());
         };
         // Records are ordered oldest to newest by (cycle, block). A log that
         // wrapped without a clean unmount still has records from the older
@@ -171,6 +349,9 @@ impl Journal {
 
         let mut assembler = xfs_rs::log_format::LogTransactionAssembler::new();
         let mut max_tid: Option<u32> = None;
+        // Collect every transaction first: the cancel table needs to look at
+        // newer items before deciding whether an older one may be replayed.
+        let mut collected: Vec<(u64, xfs_rs::log_format::LogTransaction)> = Vec::new();
         for record in replay {
             if record.header.h_fmt != Self::native_format() {
                 return Err(FsError::NotSupported);
@@ -180,16 +361,49 @@ impl Journal {
                 continue;
             }
             for transaction in recovered.transactions {
-                max_tid = Some(max_tid.map_or(transaction.tid, |tid| tid.max(transaction.tid)));
-                self.apply_items(
-                    &transaction.items,
-                    &transaction.inode_items,
-                    record.header.h_lsn,
-                )?;
+                collected.push((record.header.h_lsn, transaction));
             }
+        }
+
+        // Buffer cancel table: walk the log newest to oldest. A cancel item
+        // hides every older item for the same block (the block was freed and
+        // may have been reused), while items newer than the cancel were
+        // already replayed. Inode items are not cancellable and are applied
+        // in log order below.
+        let mut cancelled = std::collections::BTreeSet::new();
+        let mut skipped = std::collections::BTreeSet::new();
+        for (tx_index, (_, transaction)) in collected.iter().enumerate().rev() {
+            for (item_index, item) in transaction.items.iter().enumerate().rev() {
+                if item.cancel || cancelled.contains(&item.block_num) {
+                    skipped.insert((tx_index, item_index));
+                }
+                if item.cancel {
+                    cancelled.insert(item.block_num);
+                }
+            }
+        }
+
+        for (tx_index, (lsn, transaction)) in collected.into_iter().enumerate() {
+            max_tid = Some(max_tid.map_or(transaction.tid, |tid| tid.max(transaction.tid)));
+            let items: Vec<xfs_rs::log_format::LogBufferItem> = transaction
+                .items
+                .into_iter()
+                .enumerate()
+                .filter(|(index, _)| !skipped.contains(&(tx_index, *index)))
+                .map(|(_, item)| item)
+                .collect();
+            if items.is_empty() && transaction.inode_items.is_empty() {
+                continue;
+            }
+            self.apply_items(&items, &transaction.inode_items, lsn)?;
         }
         if let Some(tid) = assembler.pending_tid() {
             max_tid = Some(max_tid.map_or(tid, |current| current.max(tid)));
+        }
+        if self.replayed {
+            // The log may have restored an inode's link count while its
+            // next-unlinked pointer still chains it into an AGI bucket.
+            self.process_unlinked_inodes()?;
         }
         self.device.flush().map_err(|_| FsError::DiskError)?;
 
@@ -324,14 +538,17 @@ impl Journal {
                 .log_start_bytes
                 .checked_add(u64::from(*record_block) * BASIC_BLOCK_SIZE)
                 .ok_or(FsError::ArithmeticOverflow)?;
-            if let Err(error) =
-                write_exact_at(self.device.as_ref(), offset, record, self.filesystem_size)
-            {
+            if let Err(error) = write_exact_at(
+                self.log_device.as_ref(),
+                offset,
+                record,
+                self.log_device_size,
+            ) {
                 self.poisoned = true;
                 return Err(error);
             }
         }
-        if self.device.flush().is_err() {
+        if self.log_device.flush().is_err() {
             self.poisoned = true;
             return Err(FsError::DiskError);
         }
@@ -378,8 +595,13 @@ impl Journal {
             .log_start_bytes
             .checked_add(u64::from(start_block) * BASIC_BLOCK_SIZE)
             .ok_or(FsError::ArithmeticOverflow)?;
-        write_exact_at(self.device.as_ref(), offset, &record, self.filesystem_size)?;
-        self.device.flush().map_err(|_| FsError::DiskError)?;
+        write_exact_at(
+            self.log_device.as_ref(),
+            offset,
+            &record,
+            self.log_device_size,
+        )?;
+        self.log_device.flush().map_err(|_| FsError::DiskError)?;
         self.advance(cycle, start_block, record_blocks, tid);
         Ok(())
     }
@@ -428,6 +650,80 @@ impl Journal {
         self.next_tid = tid.wrapping_add(1);
     }
 
+    /// Decode every record without replaying anything.
+    ///
+    /// A record that cannot be decoded keeps its header and records the error;
+    /// decoding stops there because later records may continue its
+    /// transaction.
+    pub(crate) fn dump(&self) -> FsResult<JournalDump> {
+        let records = self.scan()?;
+        let mut dump = JournalDump::default();
+        let mut assembler = xfs_rs::log_format::LogTransactionAssembler::new();
+        for record in &records {
+            let mut summary = JournalRecord {
+                block: record.block,
+                cycle: record.header.h_cycle,
+                lsn: record.header.h_lsn,
+                tail_lsn: record.header.h_tail_lsn,
+                previous_block: record.header.h_prev_block,
+                payload_bytes: record.header.h_len,
+                num_logops: record.header.h_num_logops,
+                transaction_ids: Vec::new(),
+                unmount: false,
+                items: Vec::new(),
+                pending_transaction: None,
+                error: None,
+            };
+            match assembler.process_record(&record.raw, self.superblock.uuid) {
+                Ok(recovered) => {
+                    summary.unmount = recovered.unmount;
+                    for transaction in recovered.transactions {
+                        summary.transaction_ids.push(transaction.tid);
+                        for item in transaction.items {
+                            summary.items.push(JournalItem::Buffer {
+                                block: item.block_num,
+                                bytes: item.data.len(),
+                                kind: format!("{:?}", item.buffer_type),
+                                inode_buffer: item.inode_buffer,
+                                dirty_chunks: item.dirty_chunks.len(),
+                            });
+                        }
+                        for item in transaction.inode_items {
+                            summary.items.push(JournalItem::Inode {
+                                ino: item.ino,
+                                block: item.block_num,
+                                fields: item.fields,
+                                bytes: u32::from(item.dsize),
+                            });
+                        }
+                    }
+                    summary.pending_transaction = assembler.pending_tid();
+                }
+                Err(error) => {
+                    // Keep dumping: later records may start fresh
+                    // transactions even if this one is undecodable.
+                    summary.error = Some(format!("{error:?}"));
+                    assembler = xfs_rs::log_format::LogTransactionAssembler::new();
+                }
+            }
+            dump.records.push(summary);
+        }
+
+        if let Some(last) = records.last() {
+            let next = Self::lsn_after(&last.header, self.log_basic_blocks);
+            dump.head_cycle = (next >> 32) as u32;
+            dump.head = next as u32;
+        }
+        let mut last_unmount = None;
+        for (index, record) in records.iter().enumerate() {
+            if is_unmount_record(&record.raw, self.superblock.uuid)? {
+                last_unmount = Some(index);
+            }
+        }
+        dump.needs_replay = records.len() > last_unmount.map_or(0, |index| index + 1);
+        Ok(dump)
+    }
+
     pub(crate) fn current_lsn(&self) -> u64 {
         (u64::from(self.cycle) << 32) | u64::from(self.head_block)
     }
@@ -460,10 +756,10 @@ impl Journal {
                 .ok_or(FsError::ArithmeticOverflow)?;
             let mut prefix = [0u8; 16];
             read_exact_at(
-                self.device.as_ref(),
+                self.log_device.as_ref(),
                 offset,
                 &mut prefix,
-                self.filesystem_size,
+                self.log_device_size,
             )?;
             let cycle = u32::from_be_bytes([prefix[4], prefix[5], prefix[6], prefix[7]]);
             if u32::from_be_bytes([prefix[0], prefix[1], prefix[2], prefix[3]]) != XLOG_HEADER_MAGIC
@@ -500,7 +796,12 @@ impl Journal {
             }
 
             let mut raw = vec![0u8; record_len as usize];
-            read_exact_at(self.device.as_ref(), offset, &mut raw, self.filesystem_size)?;
+            read_exact_at(
+                self.log_device.as_ref(),
+                offset,
+                &mut raw,
+                self.log_device_size,
+            )?;
             let header = match decode_record_header(&raw, self.superblock.uuid) {
                 Ok(header) => header,
                 Err(_) => {
@@ -539,6 +840,133 @@ impl Journal {
         Ok(records.len() > last_unmount.map_or(0, |index| index + 1))
     }
 
+    /// Reconcile the AGI unlinked buckets with inode link counts after
+    /// replay.
+    ///
+    /// Each bucket is a circular list of AG-relative inode numbers linked by
+    /// `di_next_unlinked`. An inode whose link count is non-zero no longer
+    /// belongs on the list (its link was restored), so it is dropped; the
+    /// remaining inodes are re-chained in order. A malformed chain fails
+    /// closed instead of being "repaired" into something else.
+    fn process_unlinked_inodes(&self) -> FsResult<()> {
+        const NULL_AGINO: u32 = u32::MAX;
+        const BUCKETS: usize = 64;
+        const MAX_CHAIN: usize = 1 << 20;
+
+        for ag in 0..self.superblock.ag_count {
+            let agi_offset = self
+                .superblock
+                .ag_offset(ag)?
+                .checked_add(2 * u64::from(self.superblock.sector_size))
+                .ok_or(FsError::ArithmeticOverflow)?;
+            let mut agi_raw = vec![0u8; self.superblock.sector_size as usize];
+            read_exact_at(
+                self.device.as_ref(),
+                agi_offset,
+                &mut agi_raw,
+                self.filesystem_size,
+            )?;
+            let mut agi = xfs_rs::AgInodeHeader::parse(&agi_raw)?;
+            let mut changed = false;
+            for (bucket, slot) in agi.unlinked.iter_mut().enumerate() {
+                let head = *slot;
+                if head == NULL_AGINO {
+                    continue;
+                }
+                // Walk the circular chain once, remembering link counts.
+                let mut chain: Vec<(u32, u32)> = Vec::new(); // (agino, nlink)
+                let mut current = head;
+                loop {
+                    if chain.len() >= MAX_CHAIN {
+                        return Err(FsError::Corrupted);
+                    }
+                    if current as usize % BUCKETS != bucket {
+                        return Err(FsError::Corrupted);
+                    }
+                    let (nlink, next) = self.read_unlinked_inode(ag, current)?;
+                    chain.push((current, nlink));
+                    if next == head {
+                        break;
+                    }
+                    if next == NULL_AGINO {
+                        return Err(FsError::Corrupted);
+                    }
+                    current = next;
+                }
+
+                let kept: Vec<u32> = chain
+                    .iter()
+                    .filter(|(_, nlink)| *nlink == 0)
+                    .map(|(agino, _)| *agino)
+                    .collect();
+                for (agino, nlink) in &chain {
+                    if *nlink != 0 {
+                        self.patch_next_unlinked(ag, *agino, NULL_AGINO)?;
+                        changed = true;
+                    }
+                }
+                if kept.is_empty() {
+                    if head != NULL_AGINO {
+                        *slot = NULL_AGINO;
+                        changed = true;
+                    }
+                    continue;
+                }
+                for (index, agino) in kept.iter().enumerate() {
+                    let next = kept[(index + 1) % kept.len()];
+                    self.patch_next_unlinked(ag, *agino, next)?;
+                }
+                if *slot != kept[0] {
+                    *slot = kept[0];
+                    changed = true;
+                }
+            }
+            if changed {
+                let raw = agi.apply_to_sector(&agi_raw, self.superblock.is_v5())?;
+                write_exact_at(self.device.as_ref(), agi_offset, &raw, self.filesystem_size)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Byte offset of one inode inside its allocation group.
+    fn inode_offset_in_ag(&self, ag: u32, agino: u32) -> FsResult<u64> {
+        let inopblog = u32::from(self.superblock.inode_per_block_log);
+        let block = u64::from(agino >> inopblog);
+        let slot = u64::from(agino & ((1u32 << inopblog) - 1));
+        self.superblock
+            .ag_offset(ag)?
+            .checked_add(block * u64::from(self.superblock.block_size))
+            .and_then(|value| value.checked_add(slot * u64::from(self.superblock.inode_size)))
+            .ok_or(FsError::ArithmeticOverflow)
+    }
+
+    /// Link count and next-unlinked pointer of an inode.
+    fn read_unlinked_inode(&self, ag: u32, agino: u32) -> FsResult<(u32, u32)> {
+        let offset = self.inode_offset_in_ag(ag, agino)?;
+        let mut raw = vec![0u8; self.superblock.inode_size as usize];
+        read_exact_at(self.device.as_ref(), offset, &mut raw, self.filesystem_size)?;
+        let inode = xfs_rs::Inode::parse_with_features(
+            &raw,
+            self.superblock.inode_size as usize,
+            self.superblock.features_incompat,
+        )?;
+        Ok((inode.core.nlink, inode.core.next_unlinked))
+    }
+
+    /// Rewrite `di_next_unlinked` of one inode (and its CRC).
+    fn patch_next_unlinked(&self, ag: u32, agino: u32, next: u32) -> FsResult<()> {
+        let offset = self.inode_offset_in_ag(ag, agino)?;
+        let inode_size = self.superblock.inode_size as usize;
+        let mut raw = vec![0u8; inode_size];
+        read_exact_at(self.device.as_ref(), offset, &mut raw, self.filesystem_size)?;
+        raw[0x60..0x64].copy_from_slice(&next.to_be_bytes());
+        if self.superblock.is_v5() {
+            xfs_rs::crc::recalculate_crc_le(&mut raw, 0x64).ok_or(FsError::BufferTooSmall)?;
+        }
+        write_exact_at(self.device.as_ref(), offset, &raw, self.filesystem_size)
+    }
+
     fn apply_items(
         &self,
         items: &[LogBufferItem],
@@ -546,12 +974,29 @@ impl Journal {
         lsn: u64,
     ) -> FsResult<()> {
         for item in items {
+            if item.cancel {
+                // The buffer is being freed; the cancel table in `recover`
+                // decides what happens to older items for the same block.
+                continue;
+            }
             let offset = item
                 .block_num
                 .checked_mul(BASIC_BLOCK_SIZE)
                 .ok_or(FsError::ArithmeticOverflow)?;
             let mut raw = vec![0u8; item.data.len()];
             read_exact_at(self.device.as_ref(), offset, &mut raw, self.filesystem_size)?;
+            if let Some(lsn_offset) = Self::metadata_lsn_offset(item.buffer_type, &raw) {
+                if let Some(field) = raw.get(lsn_offset..lsn_offset + 8) {
+                    let on_disk =
+                        u64::from_be_bytes(field.try_into().map_err(|_| FsError::Corrupted)?);
+                    if on_disk != 0 && on_disk >= lsn {
+                        // The metadata was already written back after this
+                        // item was logged; replaying it would roll the
+                        // buffer back.
+                        continue;
+                    }
+                }
+            }
             if item.dirty_chunks.is_empty() {
                 raw.copy_from_slice(&item.data);
             } else {
@@ -582,6 +1027,49 @@ impl Journal {
         Ok(())
     }
 
+    /// Byte offset of the on-disk LSN field of a metadata buffer, when the
+    /// buffer's magic identifies a structure that has one at a fixed location.
+    ///
+    /// The magic check matters: a buffer type covers many block layouts, and
+    /// reading an LSN from the wrong offset could wrongly skip a needed
+    /// replay. Inode clusters are validated per inode by the inode replay
+    /// path and are therefore not listed here.
+    fn metadata_lsn_offset(
+        buffer_type: xfs_rs::log_format::LogBufferType,
+        raw: &[u8],
+    ) -> Option<usize> {
+        use xfs_rs::log_format::LogBufferType;
+
+        let magic = raw
+            .get(..4)
+            .map(|bytes| u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))?;
+        match buffer_type {
+            LogBufferType::Sb if magic == xfs_rs::XFS_SB_MAGIC => Some(0xF0),
+            LogBufferType::Agf if magic == xfs_rs::XFS_AGF_MAGIC => Some(0xD0),
+            LogBufferType::Agi if magic == xfs_rs::XFS_AGI_MAGIC => Some(0x140),
+            LogBufferType::Btree
+                if matches!(
+                    magic,
+                    xfs_rs::XFS_ABTB_MAGIC
+                        | xfs_rs::XFS_ABTB_CRC_MAGIC
+                        | xfs_rs::XFS_ABTC_MAGIC
+                        | xfs_rs::XFS_ABTC_CRC_MAGIC
+                        | xfs_rs::XFS_IBT_MAGIC
+                        | xfs_rs::XFS_IBT_CRC_MAGIC
+                        | xfs_rs::XFS_FIBT_MAGIC
+                        | xfs_rs::XFS_FIBT_CRC_MAGIC
+                        | xfs_rs::XFS_RMAP_CRC_MAGIC
+                        | xfs_rs::XFS_REFCOUNT_CRC_MAGIC
+                        | xfs_rs::XFS_BMAP_MAGIC
+                        | xfs_rs::XFS_BMAP_CRC_MAGIC
+                ) =>
+            {
+                Some(0x18)
+            }
+            _ => None,
+        }
+    }
+
     fn block_after(header: &LogRecordHeader, log_blocks: u32) -> u32 {
         // A record is one 512-byte header block followed by `h_len` payload
         // bytes; `h_len` itself excludes the header.
@@ -603,6 +1091,17 @@ impl Journal {
         };
         (u64::from(cycle) << 32) | u64::from(block)
     }
+}
+
+/// Read-only structural dump of the internal log of `device`.
+///
+/// Unlike a writable mount, this never replays records or writes to the
+/// device.
+pub fn dump_internal_log(
+    device: Arc<dyn BlockDevice>,
+    superblock: Superblock,
+) -> FsResult<JournalDump> {
+    Journal::new(device, superblock)?.dump()
 }
 
 #[cfg(test)]
@@ -627,12 +1126,16 @@ mod tests {
 
     impl Device {
         fn new() -> Arc<Self> {
-            Arc::new(Self {
+            let device = Arc::new(Self {
                 data: Mutex::new(vec![0u8; 4096 * 128]),
                 flush_calls: AtomicUsize::new(0),
                 log_writes: AtomicUsize::new(0),
                 fail_write_at: AtomicU64::new(u64::MAX),
-            })
+            });
+            // A real allocation group always has its AGI header, and the
+            // unlinked-list pass after every replay validates it.
+            write_agi(&device, [u32::MAX; 64]);
+            device
         }
     }
 
@@ -719,6 +1222,7 @@ mod tests {
                     data: logged,
                     buffer_type: LogBufferType::Btree,
                     inode_buffer: false,
+                    cancel: false,
                     dirty_chunks: vec![0, 2],
                 }],
                 inode_items: Vec::new(),
@@ -811,6 +1315,32 @@ mod tests {
         }
     }
 
+    fn cancel_record(tid: u32, block: u32, target: u64, byte: u8, prev_block: u32) -> Vec<u8> {
+        encode_transaction(
+            &LogTransaction {
+                tid,
+                items: vec![LogBufferItem {
+                    block_num: target,
+                    data: vec![byte; 512],
+                    buffer_type: LogBufferType::Btree,
+                    inode_buffer: false,
+                    cancel: true,
+                    dirty_chunks: Vec::new(),
+                }],
+                inode_items: Vec::new(),
+            },
+            1,
+            block,
+            prev_block,
+            0,
+            [0xA5; 16],
+            DEFAULT_ICLOG_SIZE,
+            XLOG_FMT_LINUX_LE,
+            tid,
+        )
+        .unwrap()
+    }
+
     fn commit_record(tid: u32, block: u32, target: u64, byte: u8, prev_block: u32) -> Vec<u8> {
         encode_transaction(
             &LogTransaction {
@@ -820,6 +1350,7 @@ mod tests {
                     data: vec![byte; 512],
                     buffer_type: LogBufferType::Btree,
                     inode_buffer: false,
+                    cancel: false,
                     dirty_chunks: Vec::new(),
                 }],
                 inode_items: Vec::new(),
@@ -869,6 +1400,7 @@ mod tests {
                         data: vec![0x40 + round; 512],
                         buffer_type: LogBufferType::Btree,
                         inode_buffer: false,
+                        cancel: false,
                         dirty_chunks: Vec::new(),
                     }],
                     Vec::new(),
@@ -906,6 +1438,7 @@ mod tests {
                     data: vec![0x77; 512],
                     buffer_type: LogBufferType::Btree,
                     inode_buffer: false,
+                    cancel: false,
                     dirty_chunks: Vec::new(),
                 }],
                 Vec::new(),
@@ -991,6 +1524,7 @@ mod tests {
             data: vec![byte; 512],
             buffer_type: LogBufferType::Btree,
             inode_buffer: false,
+            cancel: false,
             dirty_chunks: Vec::new(),
         }
     }
@@ -1038,6 +1572,7 @@ mod tests {
                 data: vec![index as u8; 512],
                 buffer_type: LogBufferType::Btree,
                 inode_buffer: false,
+                cancel: false,
                 dirty_chunks: Vec::new(),
             })
             .collect();
@@ -1183,6 +1718,7 @@ mod tests {
                     data: vec![0x11; 512],
                     buffer_type: LogBufferType::Btree,
                     inode_buffer: false,
+                    cancel: false,
                     dirty_chunks: Vec::new(),
                 }],
                 inode_items: Vec::new(),
@@ -1209,6 +1745,7 @@ mod tests {
             data: vec![0x22; 512],
             buffer_type: LogBufferType::Agf,
             inode_buffer: false,
+            cancel: false,
             dirty_chunks: Vec::new(),
         }];
         journal.commit(items.clone(), Vec::new()).unwrap();
@@ -1221,5 +1758,338 @@ mod tests {
         let mut reopened = Journal::new(device.clone(), superblock()).unwrap();
         reopened.recover().unwrap();
         assert!(!reopened.is_poisoned());
+    }
+
+    #[test]
+    fn dump_reports_headers_and_decoded_items() {
+        let device = Device::new();
+        let superblock = superblock();
+        let mut journal = Journal::new(device.clone(), superblock.clone()).unwrap();
+        journal
+            .commit(
+                vec![LogBufferItem {
+                    block_num: 20,
+                    data: vec![0xAA; 512],
+                    buffer_type: LogBufferType::Agf,
+                    inode_buffer: false,
+                    cancel: false,
+                    dirty_chunks: Vec::new(),
+                }],
+                Vec::new(),
+            )
+            .unwrap();
+
+        let dump = dump_internal_log(device, superblock).unwrap();
+        assert_eq!(dump.records.len(), 1);
+        let record = &dump.records[0];
+        assert_eq!(record.block, 0);
+        assert_eq!(record.cycle, 1);
+        assert_eq!(record.error, None);
+        assert_eq!(record.transaction_ids.len(), 1);
+        assert!(!record.unmount);
+        assert!(matches!(
+            record.items.as_slice(),
+            [JournalItem::Buffer {
+                block: 20,
+                bytes: 512,
+                inode_buffer: false,
+                ..
+            }]
+        ));
+        assert!(dump.describe().contains("buffer block 20"));
+        assert!(dump.needs_replay);
+    }
+
+    #[test]
+    fn dump_of_a_clean_or_empty_log_is_small() {
+        let device = Device::new();
+        let superblock = superblock();
+        let empty = dump_internal_log(device.clone(), superblock.clone()).unwrap();
+        assert!(empty.records.is_empty());
+        assert!(!empty.needs_replay);
+        assert!(empty.describe().contains("no records"));
+
+        let mut journal = Journal::new(device.clone(), superblock.clone()).unwrap();
+        journal.shutdown().unwrap();
+        let clean = dump_internal_log(device, superblock).unwrap();
+        assert_eq!(clean.records.len(), 1);
+        assert!(clean.records[0].unmount);
+        assert!(!clean.needs_replay);
+        assert!(clean.describe().contains("unmount"));
+    }
+
+    #[test]
+    fn replay_skips_metadata_newer_than_the_log_item() {
+        let device = Device::new();
+        let superblock = superblock();
+        let mut journal = Journal::new(device.clone(), superblock.clone()).unwrap();
+        let mut data = vec![0u8; 512];
+        data[0..4].copy_from_slice(&xfs_rs::XFS_AGF_MAGIC.to_be_bytes());
+        data[0x40] = 0xAA; // marker outside the LSN field
+        journal
+            .commit(
+                vec![LogBufferItem {
+                    block_num: 4,
+                    data,
+                    buffer_type: LogBufferType::Agf,
+                    inode_buffer: false,
+                    cancel: false,
+                    dirty_chunks: Vec::new(),
+                }],
+                Vec::new(),
+            )
+            .unwrap();
+
+        // The AGF on disk claims to be newer than the log item: keep it.
+        write_exact_at(
+            device.as_ref(),
+            4 * 512 + 0xD0,
+            &u64::MAX.to_be_bytes(),
+            device.size(),
+        )
+        .unwrap();
+        let mut recovered = Journal::new(device.clone(), superblock.clone()).unwrap();
+        recovered.recover().unwrap();
+        let data = device.data.lock().unwrap();
+        let raw = &data[4 * 512..4 * 512 + 512];
+        assert_eq!(
+            u64::from_be_bytes(raw[0xD0..0xD8].try_into().unwrap()),
+            u64::MAX,
+            "newer AGF must not be replayed"
+        );
+    }
+
+    #[test]
+    fn replay_applies_metadata_with_no_newer_on_disk_lsn() {
+        let device = Device::new();
+        let superblock = superblock();
+        let mut journal = Journal::new(device.clone(), superblock.clone()).unwrap();
+        let mut data = vec![0u8; 512];
+        data[0..4].copy_from_slice(&xfs_rs::XFS_AGF_MAGIC.to_be_bytes());
+        data[0x40] = 0xAA;
+        journal
+            .commit(
+                vec![LogBufferItem {
+                    block_num: 4,
+                    data,
+                    buffer_type: LogBufferType::Agf,
+                    inode_buffer: false,
+                    cancel: false,
+                    dirty_chunks: Vec::new(),
+                }],
+                Vec::new(),
+            )
+            .unwrap();
+
+        // A zero on-disk LSN means "never written back": replay it.
+        let mut recovered = Journal::new(device.clone(), superblock).unwrap();
+        recovered.recover().unwrap();
+        let data = device.data.lock().unwrap();
+        assert_eq!(data[4 * 512 + 0x40], 0xAA);
+    }
+
+    #[test]
+    fn older_buffer_before_a_cancel_is_not_replayed() {
+        let device = Device::new();
+        let superblock = superblock();
+        let log_start = Journal::new(device.clone(), superblock.clone())
+            .unwrap()
+            .log_start_bytes;
+        let older = commit_record(1, 0, 4, 0xAA, u32::MAX);
+        let second_block = u32::try_from(older.len() / 512).unwrap();
+        write_exact_at(device.as_ref(), log_start, &older, device.size()).unwrap();
+        let cancel = cancel_record(2, second_block, 4, 0xBB, 0);
+        write_exact_at(
+            device.as_ref(),
+            log_start + older.len() as u64,
+            &cancel,
+            device.size(),
+        )
+        .unwrap();
+
+        let mut journal = Journal::new(device.clone(), superblock).unwrap();
+        journal.recover().unwrap();
+        let data = device.data.lock().unwrap();
+        assert_eq!(
+            data[4 * 512],
+            0,
+            "a buffer cancelled by a newer item must not be replayed"
+        );
+    }
+
+    #[test]
+    fn newer_buffer_after_a_cancel_is_replayed() {
+        let device = Device::new();
+        let superblock = superblock();
+        let log_start = Journal::new(device.clone(), superblock.clone())
+            .unwrap()
+            .log_start_bytes;
+        let cancel = cancel_record(1, 0, 4, 0xBB, u32::MAX);
+        let second_block = u32::try_from(cancel.len() / 512).unwrap();
+        write_exact_at(device.as_ref(), log_start, &cancel, device.size()).unwrap();
+        let newer = commit_record(2, second_block, 4, 0xAA, 0);
+        write_exact_at(
+            device.as_ref(),
+            log_start + cancel.len() as u64,
+            &newer,
+            device.size(),
+        )
+        .unwrap();
+
+        let mut journal = Journal::new(device.clone(), superblock).unwrap();
+        journal.recover().unwrap();
+        let data = device.data.lock().unwrap();
+        assert_eq!(
+            data[4 * 512],
+            0xAA,
+            "an item logged after the cancel owns the block again"
+        );
+    }
+
+    #[test]
+    fn newest_buffer_wins_without_a_cancel() {
+        let device = Device::new();
+        let superblock = superblock();
+        let log_start = Journal::new(device.clone(), superblock.clone())
+            .unwrap()
+            .log_start_bytes;
+        let older = commit_record(1, 0, 4, 0xAA, u32::MAX);
+        let second_block = u32::try_from(older.len() / 512).unwrap();
+        write_exact_at(device.as_ref(), log_start, &older, device.size()).unwrap();
+        let newer = commit_record(2, second_block, 4, 0xBB, 0);
+        write_exact_at(
+            device.as_ref(),
+            log_start + older.len() as u64,
+            &newer,
+            device.size(),
+        )
+        .unwrap();
+
+        let mut journal = Journal::new(device.clone(), superblock).unwrap();
+        journal.recover().unwrap();
+        let data = device.data.lock().unwrap();
+        assert_eq!(data[4 * 512], 0xBB);
+    }
+
+    fn write_agi(device: &Arc<Device>, unlinked: [u32; 64]) {
+        let superblock = superblock();
+        let agi = xfs_rs::AgInodeHeader {
+            magic: xfs_rs::XFS_AGI_MAGIC,
+            version: 1,
+            seq_number: 0,
+            length: superblock.ag_blocks,
+            inode_count: 0,
+            inode_root: 0,
+            inode_level: 0,
+            free_inode_count: 0,
+            recent_inode: u32::MAX,
+            dir_inode: u32::MAX,
+            unlinked,
+            crc: 0,
+            lsn: 0,
+            uuid: superblock.uuid,
+            free_inode_root: u32::MAX,
+            free_inode_level: 0,
+            inode_btree_blocks: 0,
+            free_inode_btree_blocks: 0,
+        };
+        let raw = agi.apply_to_sector(&vec![0u8; 512], true).unwrap();
+        write_exact_at(device.as_ref(), 2 * 512, &raw, device.size()).unwrap();
+    }
+
+    fn write_unlinked_inode(device: &Arc<Device>, agino: u32, nlink: u32, next: u32) {
+        let superblock = superblock();
+        let mut core = xfs_rs::inode_alloc::create_empty_inode_core_at(
+            0o100644,
+            0,
+            0,
+            3,
+            u64::from(agino),
+            &superblock.uuid,
+            false,
+            0,
+            0,
+        )
+        .unwrap();
+        core.nlink = nlink;
+        core.next_unlinked = next;
+        let inode = xfs_rs::Inode {
+            core,
+            data_fork: xfs_rs::DataFork::Local(Vec::new()),
+        };
+        let raw = crate::inode_write::serialize_inode(&inode, 512).unwrap();
+        let offset = u64::from(agino >> 3) * 4096 + u64::from(agino & 7) * 512;
+        write_exact_at(device.as_ref(), offset, &raw, device.size()).unwrap();
+    }
+
+    fn read_unlinked_inode(device: &Arc<Device>, agino: u32) -> (u32, u32) {
+        let offset = u64::from(agino >> 3) * 4096 + u64::from(agino & 7) * 512;
+        let mut raw = [0u8; 512];
+        read_exact_at(device.as_ref(), offset, &mut raw, device.size()).unwrap();
+        let inode = xfs_rs::Inode::parse(&raw, 512).unwrap();
+        (inode.core.nlink, inode.core.next_unlinked)
+    }
+
+    fn read_agi_unlinked(device: &Arc<Device>) -> [u32; 64] {
+        let mut raw = [0u8; 512];
+        read_exact_at(device.as_ref(), 2 * 512, &mut raw, device.size()).unwrap();
+        xfs_rs::AgInodeHeader::parse(&raw).unwrap().unlinked
+    }
+
+    /// Seed one committed record so that recovery has something to replay.
+    fn seed_log(device: &Arc<Device>) {
+        let log_start = Journal::new(device.clone(), superblock())
+            .unwrap()
+            .log_start_bytes;
+        let seed = commit_record(1, 0, 4, 0xAA, u32::MAX);
+        write_exact_at(device.as_ref(), log_start, &seed, device.size()).unwrap();
+    }
+
+    #[test]
+    fn unlinked_inode_with_links_is_removed_from_the_agi() {
+        let device = Device::new();
+        let mut unlinked = [u32::MAX; 64];
+        unlinked[16] = 16; // bucket = agino % 64
+        write_agi(&device, unlinked);
+        write_unlinked_inode(&device, 16, 1, 16);
+        seed_log(&device);
+
+        let mut journal = Journal::new(device.clone(), superblock()).unwrap();
+        journal.recover().unwrap();
+        assert_eq!(read_agi_unlinked(&device)[16], u32::MAX);
+        assert_eq!(read_unlinked_inode(&device, 16).1, u32::MAX);
+    }
+
+    #[test]
+    fn unlinked_inode_without_links_stays_in_the_agi() {
+        let device = Device::new();
+        let mut unlinked = [u32::MAX; 64];
+        unlinked[16] = 16;
+        write_agi(&device, unlinked);
+        write_unlinked_inode(&device, 16, 0, 16);
+        seed_log(&device);
+
+        let mut journal = Journal::new(device.clone(), superblock()).unwrap();
+        journal.recover().unwrap();
+        assert_eq!(read_agi_unlinked(&device)[16], 16);
+        assert_eq!(read_unlinked_inode(&device, 16).1, 16);
+    }
+
+    #[test]
+    fn mixed_unlinked_chain_is_rewritten_in_order() {
+        let device = Device::new();
+        let mut unlinked = [u32::MAX; 64];
+        unlinked[16] = 16;
+        write_agi(&device, unlinked);
+        // 16 -> 80 -> 16 (same bucket), 16 has a link again, 80 does not.
+        write_unlinked_inode(&device, 16, 1, 80);
+        write_unlinked_inode(&device, 80, 0, 16);
+        seed_log(&device);
+
+        let mut journal = Journal::new(device.clone(), superblock()).unwrap();
+        journal.recover().unwrap();
+        assert_eq!(read_agi_unlinked(&device)[16], 80);
+        assert_eq!(read_unlinked_inode(&device, 16).1, u32::MAX);
+        assert_eq!(read_unlinked_inode(&device, 80).1, 80);
     }
 }

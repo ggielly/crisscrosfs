@@ -10,6 +10,7 @@ use std::{collections::BTreeMap, sync::Arc};
 use fs_abstraction::{BlockDevice, FsError, FsResult};
 use xfs_rs::{
     freespace::AllocRec,
+    refcount::RefcountRec,
     rmap::RmapTree,
     short_btree::{
         collect_short_btree_checked,
@@ -113,12 +114,27 @@ impl AgState {
 
     fn rmap_remove(&mut self, extent: FreeExtent, owner: ExtentOwner) -> FsResult<()> {
         if let Some(tree) = &mut self.rmap {
-            tree.remove(
-                extent.ag_block,
-                extent.block_count,
-                owner.owner,
-                owner.offset,
-            )?;
+            // Records can be split per block (data writes allocate one block
+            // at a time) or cover several blocks with one offset (CoW and
+            // metadata allocations), so remove block by block. Data-fork
+            // records advance their offset with the file block; metadata
+            // owners keep one offset for all their blocks.
+            let metadata = owner.owner & (1u64 << 63) != 0;
+            for index in 0..extent.block_count {
+                let block = extent
+                    .ag_block
+                    .checked_add(index)
+                    .ok_or(FsError::ArithmeticOverflow)?;
+                let offset = if metadata {
+                    owner.offset
+                } else {
+                    owner
+                        .offset
+                        .checked_add(u64::from(index))
+                        .ok_or(FsError::ArithmeticOverflow)?
+                };
+                tree.remove(block, 1, owner.owner, offset)?;
+            }
         }
         Ok(())
     }
@@ -300,8 +316,17 @@ impl BlockAllocator {
         }) {
             return Err(FsError::AlreadyExists);
         }
-        if let Some(tree) = &state.refcount {
-            tree.ensure_unshared(start, extent.block_count, ag_blocks)?;
+        if state
+            .refcount
+            .as_ref()
+            .is_some_and(|tree| refcount_overlaps(&tree.records, start, extent.block_count))
+        {
+            // Blocks still owned by another file only lose this reference;
+            // they must not return to the free-space btrees.
+            let tree = state.refcount.as_mut().ok_or(FsError::Corrupted)?;
+            unshare_exact(&mut tree.records, start, extent.block_count)?;
+            state.dirty = true;
+            return Ok(());
         }
         state.rmap_remove(extent, owner)?;
         state.free.push(AllocRec {
@@ -323,6 +348,58 @@ impl BlockAllocator {
         if let Some(tree) = &state.refcount {
             tree.ensure_unshared(extent.ag_block, extent.block_count, ag_blocks)?;
         }
+        Ok(())
+    }
+
+    /// Number of owners of `[start, start + count)`: 1 when no REFCOUNBT
+    /// record tracks the range.
+    pub fn extent_refcount(&mut self, start: u64, count: u32) -> FsResult<u32> {
+        let ag_blocks = self.sb.ag_blocks;
+        let extent = FreeExtent::from_absolute_block(start, count, ag_blocks)?;
+        let state = self.load_ag(extent.ag_num)?;
+        Ok(state.refcount.as_ref().map_or(1, |tree| {
+            refcount_max(&tree.records, extent.ag_block, extent.block_count)
+        }))
+    }
+
+    /// Whether any block of `[start, start + count)` is shared.
+    pub fn is_extent_shared(&mut self, start: u64, count: u32) -> FsResult<bool> {
+        Ok(self.extent_refcount(start, count)? > 1)
+    }
+
+    /// Add one owner to `[start, start + count)`, creating REFCOUNBT records.
+    ///
+    /// Restricted profile: the range must not overlap an existing record and
+    /// the AG must already have a REFCOUNBT, so records are only ever added to
+    /// an existing leaf. Adjacent records with the same count are merged.
+    pub fn share_extent(&mut self, start: u64, count: u32) -> FsResult<()> {
+        if count == 0 {
+            return Err(FsError::InvalidArgument);
+        }
+        let ag_blocks = self.sb.ag_blocks;
+        let extent = FreeExtent::from_absolute_block(start, count, ag_blocks)?;
+        let state = self.load_ag(extent.ag_num)?;
+        let tree = state.refcount.as_mut().ok_or(FsError::NotSupported)?;
+        share_new(&mut tree.records, extent.ag_block, extent.block_count)?;
+        state.dirty = true;
+        Ok(())
+    }
+
+    /// Remove one owner from `[start, start + count)`.
+    ///
+    /// Restricted profile: the range must be exactly covered by records whose
+    /// count is exactly 2; any other sharing shape fails closed so a block can
+    /// never be freed while another file still references it.
+    pub fn unshare_extent(&mut self, start: u64, count: u32) -> FsResult<()> {
+        if count == 0 {
+            return Err(FsError::InvalidArgument);
+        }
+        let ag_blocks = self.sb.ag_blocks;
+        let extent = FreeExtent::from_absolute_block(start, count, ag_blocks)?;
+        let state = self.load_ag(extent.ag_num)?;
+        let tree = state.refcount.as_mut().ok_or(FsError::Corrupted)?;
+        unshare_exact(&mut tree.records, extent.ag_block, extent.block_count)?;
+        state.dirty = true;
         Ok(())
     }
 
@@ -364,12 +441,6 @@ impl BlockAllocator {
                 self.sb.metadata_uuid(),
                 ag_num,
             )?;
-            eprintln!(
-                "rmap plan = {:?}",
-                rmap_plan
-                    .as_ref()
-                    .map(|plan| (plan.blocks.len(), plan.levels.len()))
-            );
             let mut bno_records: Vec<Vec<u8>> =
                 free.iter().map(|rec| rec.to_bytes().to_vec()).collect();
             let mut cnt_records: Vec<AllocRec> = free.clone();
@@ -934,6 +1005,96 @@ fn canonicalize(records: &mut Vec<AllocRec>) -> FsResult<()> {
     Ok(())
 }
 
+// ------------------------------------------------- REFCOUNBT maintenance
+//
+// The writer supports a restricted sharing profile: a range is either
+// untracked (one owner) or exactly covered by count-2 records. Anything else
+// (counts above two, partial overlap, CoW staging owned by the Cow fork) fails
+// closed so a block is never freed while another owner still references it.
+
+/// Whether any REFCOUNBT record overlaps `[start, start + count)`.
+fn refcount_overlaps(records: &[RefcountRec], start: u32, count: u32) -> bool {
+    let end = u64::from(start) + u64::from(count);
+    records.iter().any(|record| {
+        u64::from(record.start_block) < end
+            && u64::from(start) < u64::from(record.start_block) + u64::from(record.block_count)
+    })
+}
+
+/// Highest reference count over the range (1 when untracked).
+fn refcount_max(records: &[RefcountRec], start: u32, count: u32) -> u32 {
+    let end = u64::from(start) + u64::from(count);
+    records
+        .iter()
+        .filter(|record| {
+            u64::from(record.start_block) < end
+                && u64::from(start) < u64::from(record.start_block) + u64::from(record.block_count)
+        })
+        .map(|record| record.refcount)
+        .max()
+        .unwrap_or(1)
+}
+
+/// Sort and merge adjacent records with equal counts.
+fn coalesce_refcount(records: &mut Vec<RefcountRec>) {
+    records.sort_by_key(|record| record.start_block);
+    let mut merged: Vec<RefcountRec> = Vec::with_capacity(records.len());
+    for record in records.drain(..) {
+        if let Some(last) = merged.last_mut() {
+            if last.refcount == record.refcount
+                && u64::from(last.start_block) + u64::from(last.block_count)
+                    == u64::from(record.start_block)
+            {
+                last.block_count = last.block_count.saturating_add(record.block_count);
+                continue;
+            }
+        }
+        merged.push(record);
+    }
+    *records = merged;
+}
+
+/// Add one owner to an untracked range.
+fn share_new(records: &mut Vec<RefcountRec>, start: u32, count: u32) -> FsResult<()> {
+    if refcount_overlaps(records, start, count) {
+        return Err(FsError::NotSupported);
+    }
+    records.push(RefcountRec {
+        start_block: start,
+        block_count: count,
+        refcount: 2,
+    });
+    coalesce_refcount(records);
+    Ok(())
+}
+
+/// Remove one owner from a range covered exactly by count-2 records.
+fn unshare_exact(records: &mut Vec<RefcountRec>, start: u32, count: u32) -> FsResult<()> {
+    let end = u64::from(start) + u64::from(count);
+    let mut covered = 0u64;
+    let mut remove = Vec::new();
+    for (index, record) in records.iter().enumerate() {
+        let record_end = u64::from(record.start_block) + u64::from(record.block_count);
+        if u64::from(record.start_block) < end && u64::from(start) < record_end {
+            if record.refcount != 2
+                || u64::from(record.start_block) < u64::from(start)
+                || record_end > end
+            {
+                return Err(FsError::NotSupported);
+            }
+            covered += u64::from(record.block_count);
+            remove.push(index);
+        }
+    }
+    if covered != u64::from(count) {
+        return Err(FsError::NotSupported);
+    }
+    for index in remove.into_iter().rev() {
+        records.remove(index);
+    }
+    Ok(())
+}
+
 fn take_free_blocks(
     free: &mut Vec<AllocRec>,
     count: usize,
@@ -1179,5 +1340,93 @@ mod tests {
         assert_eq!(state.agf.rmap_level, 2);
         assert_eq!(state.agf.rmap_blocks, 3);
         assert!(!state.dirty);
+    }
+
+    #[test]
+    fn shared_extents_are_refcounted_and_released_without_freeing() {
+        use xfs_rs::refcount::{RefcountRec, RefcountTree};
+
+        let device = MemoryDevice::new(1 << 20);
+        let sb = test_superblock();
+        let mut allocator = BlockAllocator::new(device, sb).unwrap();
+        allocator.insert_test_ag(
+            0,
+            vec![AllocRec {
+                start_block: 300,
+                block_count: 10,
+            }],
+        );
+        allocator.states.get_mut(&0).unwrap().refcount =
+            Some(RefcountTree::new_leaf(5, Vec::new()));
+
+        assert!(!allocator.is_extent_shared(200, 4).unwrap());
+        allocator.share_extent(200, 4).unwrap();
+        assert!(allocator.is_extent_shared(200, 4).unwrap());
+        assert_eq!(allocator.extent_refcount(200, 4).unwrap(), 2);
+        assert_eq!(
+            allocator.states[&0].refcount.as_ref().unwrap().records,
+            vec![RefcountRec {
+                start_block: 200,
+                block_count: 4,
+                refcount: 2,
+            }]
+        );
+
+        // Adjacent sharing merges; overlapping records are refused.
+        allocator.share_extent(204, 2).unwrap();
+        assert_eq!(
+            allocator.states[&0].refcount.as_ref().unwrap().records,
+            vec![RefcountRec {
+                start_block: 200,
+                block_count: 6,
+                refcount: 2,
+            }]
+        );
+        assert!(matches!(
+            allocator.share_extent(203, 2),
+            Err(FsError::NotSupported)
+        ));
+        // Partial release is refused: the rest is still shared.
+        assert!(matches!(
+            allocator.unshare_extent(200, 2),
+            Err(FsError::NotSupported)
+        ));
+
+        // Freeing a shared extent only drops the reference.
+        let free_before = allocator.states[&0].free.clone();
+        allocator
+            .free_blocks(
+                FreeExtent {
+                    ag_num: 0,
+                    ag_block: 200,
+                    block_count: 6,
+                },
+                crate::allocator::ExtentOwner::new(1, 0),
+            )
+            .unwrap();
+        assert_eq!(allocator.states[&0].free, free_before);
+        assert!(!allocator.is_extent_shared(200, 6).unwrap());
+        assert!(allocator.states[&0]
+            .refcount
+            .as_ref()
+            .unwrap()
+            .records
+            .is_empty());
+
+        // Once unshared, freeing returns the blocks normally.
+        allocator
+            .free_blocks(
+                FreeExtent {
+                    ag_num: 0,
+                    ag_block: 200,
+                    block_count: 6,
+                },
+                crate::allocator::ExtentOwner::new(1, 0),
+            )
+            .unwrap();
+        assert!(allocator.states[&0]
+            .free
+            .iter()
+            .any(|record| record.start_block == 200 && record.block_count == 6));
     }
 }

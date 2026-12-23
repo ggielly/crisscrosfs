@@ -25,6 +25,8 @@ pub struct MountOptions {
     pub dispatcher_threads: u32,
     /// Blocking VFS workers for async callbacks (0 = built-in default).
     pub io_workers: u32,
+    /// External log device image, for filesystems without an internal log.
+    pub log_image: Option<std::path::PathBuf>,
 }
 
 impl Default for MountOptions {
@@ -39,6 +41,7 @@ impl Default for MountOptions {
             case_insensitive_lookup: false,
             dispatcher_threads: 0,
             io_workers: 0,
+            log_image: None,
         }
     }
 }
