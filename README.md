@@ -4,6 +4,16 @@ CrissCrossFS is an experimental XFS filesystem driver for Windows, written in Ru
 
 > **Status:** experimental. Do not use on production data. Physical disks, partitions, and volumes remain read-only. Writable image mounts use the real XFS internal log, but supported on-disk feature combinations and directory geometries are intentionally bounded.
 
+
+## Desktop GUI
+
+`crisscrossfs-gui.exe` is a native Win32 front-end built directly on the `windows`
+crate: it lists the XFS volumes found on the machine plus any image file you
+pick, mounts and unmounts them on a free drive letter, and keeps running in the
+notification area when the window is closed.
+
+![CrissCrossFS desktop GUI](docs/screenshots/gui.png)
+
 ## Features
 
 **Reading**
@@ -180,14 +190,7 @@ The writer fails closed rather than silently producing incomplete metadata:
 - Read-only mounts never replay the log. When the log still holds committed transactions the driver warns that recent changes are not visible, the equivalent of Linux `norecovery`; mount read-write to replay them.
 - Writable mounts log a warning: the writer is experimental, so keep a backup of the image and validate it with `xfs_repair` afterwards.
 
-## Desktop GUI
 
-`crisscrossfs-gui.exe` is a native Win32 front-end built directly on the `windows`
-crate: it lists the XFS volumes found on the machine plus any image file you
-pick, mounts and unmounts them on a free drive letter, and keeps running in the
-notification area when the window is closed.
-
-![CrissCrossFS desktop GUI](docs/screenshots/gui.png)
 
 The **File** menu holds the previous mounts, the configuration file and *Exit*;
 **Help → About** shows the version and license.
