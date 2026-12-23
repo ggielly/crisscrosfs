@@ -95,6 +95,7 @@ use windows::{
             },
             WindowsAndMessaging::{
                 AppendMenuW,
+                CreateMenu,
                 CreatePopupMenu,
                 CreateWindowExW,
                 DefWindowProcW,
@@ -137,9 +138,12 @@ use windows::{
                 ES_READONLY,
                 GWLP_USERDATA,
                 HICON,
+                HMENU,
                 IDC_ARROW,
                 MB_ICONERROR,
+                MB_ICONINFORMATION,
                 MB_OK,
+                MF_POPUP,
                 MF_SEPARATOR,
                 MF_STRING,
                 SIZE_MINIMIZED,
@@ -214,6 +218,9 @@ const IDM_SHOW: usize = 4001;
 const IDM_UNMOUNT_ALL: usize = 4002;
 const IDM_EXIT: usize = 4003;
 const IDM_SETTINGS: usize = 4004;
+const IDM_FILE_HISTORY: usize = 4005;
+const IDM_FILE_CONFIG: usize = 4006;
+const IDM_HELP_ABOUT: usize = 4007;
 
 /// Launch the GUI.  Blocks until the last window is destroyed.
 pub fn run(debug: bool) -> Result<()> {
@@ -304,6 +311,7 @@ unsafe fn run_inner(debug: bool) -> windows::core::Result<()> {
         return Err(windows::core::Error::from_win32());
     }
 
+    let menu = build_menu()?;
     let hwnd = CreateWindowExW(
         WINDOW_EX_STYLE(0),
         class_name,
@@ -314,7 +322,7 @@ unsafe fn run_inner(debug: bool) -> windows::core::Result<()> {
         820 * system_dpi / 96,
         560 * system_dpi / 96,
         HWND(std::ptr::null_mut()),
-        windows::Win32::UI::WindowsAndMessaging::HMENU(std::ptr::null_mut()),
+        menu,
         hinstance,
         None,
     )?;
@@ -349,6 +357,23 @@ unsafe fn run_inner(debug: bool) -> windows::core::Result<()> {
     drop(Box::from_raw(app_ptr));
 
     Ok(())
+}
+
+/// Menu bar: File (mount history, configuration, exit) and Help (about).
+unsafe fn build_menu() -> windows::core::Result<HMENU> {
+    let file = CreatePopupMenu()?;
+    let _ = AppendMenuW(file, MF_STRING, IDM_FILE_HISTORY, w!("Mount history..."));
+    let _ = AppendMenuW(file, MF_STRING, IDM_FILE_CONFIG, w!("Configuration"));
+    let _ = AppendMenuW(file, MF_SEPARATOR, 0, PCWSTR::null());
+    let _ = AppendMenuW(file, MF_STRING, IDM_EXIT, w!("Exit"));
+
+    let help = CreatePopupMenu()?;
+    let _ = AppendMenuW(help, MF_STRING, IDM_HELP_ABOUT, w!("About CrissCrossFS"));
+
+    let menu = CreateMenu()?;
+    let _ = AppendMenuW(menu, MF_POPUP, file.0 as usize, w!("File"));
+    let _ = AppendMenuW(menu, MF_POPUP, help.0 as usize, w!("Help"));
+    Ok(menu)
 }
 
 unsafe fn create_ui_font(dpi: i32) -> HFONT {
@@ -1257,6 +1282,8 @@ impl App {
                     unclean,
                 });
                 self.settings.last_drive = drive.to_string();
+                self.settings
+                    .remember_mount(format!("{drive}  <-  {}", entry.detail));
                 self.persist_settings();
                 self.refresh_drives();
                 self.populate_list();
@@ -1558,6 +1585,58 @@ impl App {
         let _ = DestroyMenu(menu);
     }
 
+    /// About box.
+    unsafe fn show_about(&self) {
+        let text = format!(
+            "CrissCrossFS {}\r\nXFS filesystem driver for Windows\r\n\r\n\
+             Built on WinFsp.\r\nLicensed under GPL-3.0-only.\r\n\
+             https://github.com/ggielly/crisscrosfs",
+            env!("CARGO_PKG_VERSION")
+        );
+        let text = wide(&text);
+        let caption = wide("About CrissCrossFS");
+        MessageBoxW(
+            self.hwnd,
+            PCWSTR(text.as_ptr()),
+            PCWSTR(caption.as_ptr()),
+            MB_OK | MB_ICONINFORMATION,
+        );
+    }
+
+    /// Previous successful mounts, most recent first.
+    unsafe fn show_mount_history(&self) {
+        let text = if self.settings.mount_history.is_empty() {
+            "No volume has been mounted yet.".to_string()
+        } else {
+            self.settings.mount_history.join("\r\n")
+        };
+        let text = wide(&text);
+        let caption = wide("Mount history");
+        MessageBoxW(
+            self.hwnd,
+            PCWSTR(text.as_ptr()),
+            PCWSTR(caption.as_ptr()),
+            MB_OK | MB_ICONINFORMATION,
+        );
+    }
+
+    /// Open the persisted settings file in the default editor.
+    unsafe fn open_configuration(&mut self) {
+        self.persist_settings();
+        let Some(path) = settings::Settings::config_path() else {
+            return;
+        };
+        let path = wide(&path.display().to_string());
+        ShellExecuteW(
+            HWND(std::ptr::null_mut()),
+            w!("open"),
+            PCWSTR(path.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+
     unsafe fn show_window(&mut self) {
         let _ = ShowWindow(self.hwnd, SW_SHOW);
         let _ = SetForegroundWindow(self.hwnd);
@@ -1662,6 +1741,9 @@ impl App {
                 }
             }
             IDM_SHOW => self.show_window(),
+            IDM_FILE_HISTORY => self.show_mount_history(),
+            IDM_FILE_CONFIG => self.open_configuration(),
+            IDM_HELP_ABOUT => self.show_about(),
             IDM_SETTINGS => {
                 if let Some(path) = settings::Settings::config_path() {
                     if let Some(folder) = path.parent() {

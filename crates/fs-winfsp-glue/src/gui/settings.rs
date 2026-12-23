@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 const MAX_RECENT_IMAGES: usize = 8;
 /// Upper bound accepted for thread/worker counts from the config file.
 const MAX_WORKERS: u32 = 256;
+/// Entries kept in the mount history.
+const MAX_MOUNT_HISTORY: usize = 20;
 
 /// User-tunable GUI state.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,6 +33,8 @@ pub struct Settings {
     pub recent_images: Vec<String>,
     /// Drive letter (for example `X:`) used by the last successful mount.
     pub last_drive: String,
+    /// Previous successful mounts, most recent first ("X:  <-  source").
+    pub mount_history: Vec<String>,
 }
 
 impl Settings {
@@ -73,6 +77,8 @@ impl Settings {
         self.recent_images
             .retain(|image| !image.is_empty() && seen.insert(image.clone()));
         self.recent_images.truncate(MAX_RECENT_IMAGES);
+        self.mount_history.retain(|entry| !entry.is_empty());
+        self.mount_history.truncate(MAX_MOUNT_HISTORY);
         // Accept only a plain drive letter such as "X:".
         let bytes = self.last_drive.as_bytes();
         if !(bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':') {
@@ -88,6 +94,16 @@ impl Settings {
         self.recent_images.retain(|existing| *existing != image);
         self.recent_images.insert(0, image);
         self.recent_images.truncate(MAX_RECENT_IMAGES);
+    }
+
+    /// Record one successful mount, most recent first.
+    pub fn remember_mount(&mut self, entry: String) {
+        if entry.is_empty() {
+            return;
+        }
+        self.mount_history.retain(|existing| *existing != entry);
+        self.mount_history.insert(0, entry);
+        self.mount_history.truncate(MAX_MOUNT_HISTORY);
     }
 }
 
@@ -145,6 +161,7 @@ mod tests {
             debug: true,
             recent_images: vec!["C:\\images\\a.img".to_string()],
             last_drive: "X:".to_string(),
+            mount_history: vec!["X:  <-  C:\\images\\a.img".to_string()],
         };
         let text = toml::to_string(&settings).unwrap();
         assert_eq!(toml::from_str::<Settings>(&text).unwrap(), settings);
@@ -175,6 +192,31 @@ mod tests {
         assert_eq!(settings.dispatcher_threads, MAX_WORKERS);
         assert_eq!(settings.io_workers, MAX_WORKERS);
         assert_eq!(settings.recent_images, vec!["a.img", "b.img"]);
+    }
+
+    #[test]
+    fn mount_history_keeps_the_most_recent_entries() {
+        let mut settings = Settings::default();
+        for index in 0..(MAX_MOUNT_HISTORY + 3) {
+            settings.remember_mount(format!("X:  <-  image{index}.img"));
+        }
+        assert_eq!(settings.mount_history.len(), MAX_MOUNT_HISTORY);
+        assert_eq!(
+            settings.mount_history[0],
+            format!("X:  <-  image{}.img", MAX_MOUNT_HISTORY + 2)
+        );
+        settings.remember_mount("X:  <-  image5.img".to_string());
+        assert_eq!(settings.mount_history[0], "X:  <-  image5.img");
+        assert_eq!(
+            settings
+                .mount_history
+                .iter()
+                .filter(|entry| *entry == "X:  <-  image5.img")
+                .count(),
+            1
+        );
+        settings.remember_mount(String::new());
+        assert_eq!(settings.mount_history.len(), MAX_MOUNT_HISTORY);
     }
 
     #[test]

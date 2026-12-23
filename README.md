@@ -189,6 +189,11 @@ notification area when the window is closed.
 
 ![CrissCrossFS desktop GUI](docs/screenshots/gui.png)
 
+The **File** menu holds the previous mounts, the configuration file and *Exit*;
+**Help → About** shows the version and license.
+
+![About box](docs/screenshots/about.png)
+
 ```powershell
 # Windowless build, meant for Explorer or a Start-menu shortcut
 target\debug\crisscrossfs-gui.exe
